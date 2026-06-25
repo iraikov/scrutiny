@@ -1,0 +1,51 @@
+;;;; -*- Hen -*-
+
+(
+ ; Your egg's license:
+ (license "GPL-3")
+
+ ; Egg category
+ (category tools)
+
+ ; A list of eggs scrutiny depends on.
+ (dependencies srfi-1 srfi-13 srfi-18 srfi-69
+               datatype crypt sha2 base64 pbkdf2
+               sqlite3 json openssl
+               spiffy intarweb uri-common
+               sxml-transforms awful
+               )
+
+ (author "Ivan Raikov")
+
+ (synopsis "Issue tracking system.")
+
+ (components (extension scrutiny-lib (csc-options "-O3" "-d1")
+                        (component-dependencies
+                         "auth-interface"
+                         "session-interface"))
+             (extension auth-interface (csc-options "-O3" "-d1"))
+             (extension session-interface (csc-options "-O3" "-d1"))
+             (extension local-auth-provider (csc-options "-O3" "-d1")
+                        (component-dependencies
+                         "auth-interface"))
+             (extension db-session-provider (csc-options "-O3" "-d1")
+                        (component-dependencies
+                         "session-interface"))
+             (extension credentials (csc-options "-O3" "-d1")
+                        (component-dependencies
+                         "scrutiny-lib"))
+             (extension project-management (csc-options "-O3" "-d1")
+                        (component-dependencies
+                         "scrutiny-lib"
+                         "credentials"))
+             (program scrutiny
+                      (source "scrutiny-cli.scm")
+                      (component-dependencies
+                       "scrutiny-lib"
+                       "db-session-provider"
+                       "local-auth-provider"
+                       "project-management")
+                      (csc-options "-O3" "-d1"))
+ )
+
+)
