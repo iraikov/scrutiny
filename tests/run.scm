@@ -13,6 +13,7 @@
         scrutiny-lib
         credentials
         project-management
+        label-management
         )
 
 ;;; --------------------------------------------------------------------------
@@ -27,7 +28,9 @@
   ;; Core issue/comment tables
   ;; (already created by ensure-db -> init-db)
   ;; Project + credential tables
-  (init-project-db (get-db)))
+  (init-project-db (get-db))
+  ;; Label tables
+  (init-label-db (get-db)))
 
 (define (teardown-test-db!)
   (*db-file* "scrutiny.db")
@@ -294,6 +297,129 @@
       (test "priority-counts is an alist" #t (list? (alist-ref 'priority-counts stats))))))
 
 (test-end "project-management")
+
+;;; --------------------------------------------------------------------------
+;;; Label management tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "label-management")
+
+;; -- create-label -----------------------------------------------------------
+
+(test-group "create-label"
+  (let ((lbl (create-label "bug" "#ff0000")))
+    (test "returns label record" #t (label? lbl))
+    (test "id starts with lbl-" #t (string-prefix? "lbl-" (label-id lbl)))
+    (test "name correct" "bug" (label-name lbl))
+    (test "color correct" "#ff0000" (label-color lbl))
+    (test "project-id defaults to empty string" "" (label-project-id lbl))))
+
+;; -- create-label scoped to project ----------------------------------------
+
+(test-group "create-label with project"
+  (let* ((p   (create-project "LabelProj" "Labels test" uid1))
+         (pid (project-id p))
+         (lbl (create-label "enhancement" "#0000ff" pid)))
+    (test "project-id stored" pid (label-project-id lbl))))
+
+;; -- get-label -------------------------------------------------------------
+
+(test-group "get-label"
+  (let* ((lbl (create-label "wontfix" "#808080"))
+         (lid (label-id lbl))
+         (lbl2 (get-label lid)))
+    (test "found by id" #t (label? lbl2))
+    (test "name preserved" "wontfix" (label-name lbl2))
+    (test "missing id returns #f" #f (get-label "no-such-label"))))
+
+;; -- update-label ----------------------------------------------------------
+
+(test-group "update-label"
+  (let* ((lbl  (create-label "old-name" "#111111"))
+         (lid  (label-id lbl))
+         (lbl2 (make-label lid "new-name" "#222222" "")))
+    (update-label lbl2)
+    (let ((lbl3 (get-label lid)))
+      (test "name updated" "new-name" (label-name lbl3))
+      (test "color updated" "#222222" (label-color lbl3)))))
+
+;; -- delete-label ----------------------------------------------------------
+
+(test-group "delete-label"
+  (let* ((lbl (create-label "to-delete" "#000000"))
+         (lid (label-id lbl)))
+    (delete-label lid)
+    (test "deleted label returns #f" #f (get-label lid))))
+
+;; -- list-labels -----------------------------------------------------------
+
+(test-group "list-labels"
+  (let* ((before (length (list-labels)))
+         (_      (create-label "list-test-global" "#123456"))
+         (after  (length (list-labels))))
+    (test "unfiltered count increases" after (+ before 1)))
+
+  (let* ((p    (create-project "LabelListProj" "Filter test" uid1))
+         (pid  (project-id p))
+         (_    (create-label "proj-label-1" "#aaaaaa" pid))
+         (_    (create-label "proj-label-2" "#bbbbbb" pid))
+         (proj-labels (list-labels pid)))
+    (test "project-filtered returns 2 labels" 2 (length proj-labels))
+    (test "all returned labels belong to project" #t
+          (every (lambda (lbl) (string=? (label-project-id lbl) pid))
+                 proj-labels))))
+
+;; -- issue-label associations ----------------------------------------------
+
+(test-group "issue-label associations"
+  (let* ((lbl  (create-label "assoc-label" "#ff00ff"))
+         (lid  (label-id lbl))
+         (iss  (make-issue (string-append "iss-lbl-" (generate-id))
+                            (current-seconds)
+                            '((title . "Label test issue") (status . "open"))
+                            '())))
+    (save-issue iss)
+    (let ((iid (issue-id iss)))
+
+      ;; Add label
+      (add-label-to-issue iid lid)
+      (let ((labels (get-issue-labels iid)))
+        (test "label appears on issue" #t
+              (any (lambda (l) (string=? (label-id l) lid)) labels)))
+
+      ;; Idempotent add
+      (add-label-to-issue iid lid)
+      (test "duplicate add does not double-count" 1
+            (length (get-issue-labels iid)))
+
+      ;; get-issues-for-label
+      (let ((iids (get-issues-for-label lid)))
+        (test "issue appears for label" #t
+              (any (lambda (i) (string=? i iid)) iids)))
+
+      ;; Remove label
+      (remove-label-from-issue iid lid)
+      (let ((labels2 (get-issue-labels iid)))
+        (test "label removed from issue" #f
+              (any (lambda (l) (string=? (label-id l) lid)) labels2))))))
+
+;; -- delete-label cascades issue_labels ------------------------------------
+
+(test-group "delete-label cascades issue_labels"
+  (let* ((lbl (create-label "cascade-label" "#cccccc"))
+         (lid (label-id lbl))
+         (iss (make-issue (string-append "iss-casc-" (generate-id))
+                           (current-seconds)
+                           '((title . "Cascade test") (status . "open"))
+                           '())))
+    (save-issue iss)
+    (let ((iid (issue-id iss)))
+      (add-label-to-issue iid lid)
+      (delete-label lid)
+      (test "label gone after delete" #f (get-label lid))
+      (test "issue-labels cleared" '() (get-issue-labels iid)))))
+
+(test-end "label-management")
 
 ;;; --------------------------------------------------------------------------
 ;;; Cleanup

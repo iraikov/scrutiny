@@ -33,7 +33,8 @@
         local-auth-provider
         session-interface
         db-session-provider
-        project-management)
+        project-management
+        label-management)
 
 (define (prompt text)
   (printf "~A: " text)
@@ -1004,7 +1005,144 @@
                    my-issues)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Update show-help function in scrutiny-cli.scm
+;;; Label management commands
+
+(define (cmd-create-label)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "manage_projects"
+          (let* ((name  (prompt "Label name"))
+                 (color (prompt "Color (e.g. #ff0000)"))
+                 (pid   (prompt "Project ID (leave blank for global)")))
+            (let ((lbl (create-label name color pid)))
+              (printf "Label created: ~A (~A)\n"
+                      (label-name lbl) (label-id lbl)))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-list-labels)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "list_issues"
+          (let* ((filter-input (prompt "Filter by project ID (leave blank for all)"))
+                 (pid          (if (string=? filter-input "") #f filter-input))
+                 (labels       (list-labels pid)))
+            (if (null? labels)
+                (printf "No labels found.\n")
+                (begin
+                  (printf "ID                      | Name                    | Color      | Project\n")
+                  (printf "------------------------+-------------------------+------------+-------------------------\n")
+                  (for-each
+                   (lambda (lbl)
+                     (printf "~A | ~A | ~A | ~A\n"
+                             (string-pad-right (label-id lbl) 23)
+                             (string-pad-right (label-name lbl) 24)
+                             (string-pad-right (label-color lbl) 10)
+                             (label-project-id lbl)))
+                   labels)))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-delete-label id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "manage_projects"
+          (let ((lbl (get-label id)))
+            (if lbl
+                (begin
+                  (printf "Are you sure you want to delete label '~A'? (y/n) "
+                          (label-name lbl))
+                  (flush-output)
+                  (let ((response (read-line)))
+                    (if (string-ci=? response "y")
+                        (begin
+                          (delete-label id)
+                          (printf "Label deleted: ~A\n" id))
+                        (printf "Deletion cancelled.\n"))))
+                (printf "Label not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-label-issue)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "update_issue"
+          (let* ((iid (prompt "Issue ID"))
+                 (lid (prompt "Label ID"))
+                 (issue (get-issue iid))
+                 (lbl   (get-label lid)))
+            (if (and issue lbl)
+                (begin
+                  (add-label-to-issue iid lid)
+                  (printf "Label '~A' added to issue ~A\n" (label-name lbl) iid))
+                (printf "Issue or label not found\n"))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-unlabel-issue)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "update_issue"
+          (let* ((iid (prompt "Issue ID"))
+                 (lid (prompt "Label ID"))
+                 (issue (get-issue iid))
+                 (lbl   (get-label lid)))
+            (if (and issue lbl)
+                (begin
+                  (remove-label-from-issue iid lid)
+                  (printf "Label '~A' removed from issue ~A\n" (label-name lbl) iid))
+                (printf "Issue or label not found\n"))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-issue-labels id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "view_issue"
+          (let ((issue (get-issue id)))
+            (if issue
+                (let ((labels (get-issue-labels id)))
+                  (if (null? labels)
+                      (printf "Issue ~A has no labels.\n" id)
+                      (begin
+                        (printf "Labels for issue ~A:\n" id)
+                        (for-each
+                         (lambda (lbl)
+                           (printf "  ~A  ~A  ~A\n"
+                                   (label-id lbl)
+                                   (label-name lbl)
+                                   (label-color lbl)))
+                         labels))))
+                (printf "Issue not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-label-issues id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "list_issues"
+          (let ((lbl (get-label id)))
+            (if lbl
+                (let ((iids (get-issues-for-label id)))
+                  (if (null? iids)
+                      (printf "No issues with label '~A'.\n" (label-name lbl))
+                      (begin
+                        (printf "Issues with label '~A':\n\n" (label-name lbl))
+                        (printf "ID                      | Title                   | Status\n")
+                        (printf "------------------------+-------------------------+------------\n")
+                        (for-each
+                         (lambda (iid)
+                           (let ((issue (get-issue iid)))
+                             (when issue
+                               (let* ((fields (issue-fields issue))
+                                      (title  (or (alist-ref 'title fields) ""))
+                                      (status (or (alist-ref 'status fields) "")))
+                                 (printf "~A | ~A | ~A\n"
+                                         (string-pad-right iid 23)
+                                         (string-pad-right
+                                          (if (> (string-length title) 24)
+                                              (string-append (substring title 0 21) "...")
+                                              title)
+                                          24)
+                                         (string-pad-right status 10))))))
+                         iids))))
+                (printf "Label not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
 (define (show-help)
   (printf "Scrutiny CLI - Command-line interface for the Scrutiny issue tracker\n\n")
   (printf "Usage: scrutiny-cli.scm <command> [options]\n\n")
@@ -1046,6 +1184,14 @@
   (printf "  project-stats         Show statistics for a project\n")
   (printf "  update-project-repo   Update project repository information\n")
   (printf "  project-activity      Show recent activity from the project repository\n")
+  (printf "\nLabel commands:\n")
+  (printf "  create-label          Create a new label\n")
+  (printf "  labels                List all labels (optionally filtered by project)\n")
+  (printf "  delete-label <id>     Delete a label\n")
+  (printf "  label-issue           Add a label to an issue\n")
+  (printf "  unlabel-issue         Remove a label from an issue\n")
+  (printf "  issue-labels <id>     List labels on an issue\n")
+  (printf "  label-issues <id>     List issues with a given label\n")
   (printf "\nGeneral commands:\n")
   (printf "  help                  Show this help message\n"))
 
@@ -1053,10 +1199,11 @@
 (define (main args)
 
   (ensure-db)
-  
+
   (init-auth)  ; Initialize authentication
   (init-session) ; Initialize session management
   (init-project-db (get-db))
+  (init-label-db (get-db))
   
   ;; Auto-refresh session when commands are run
   (maybe-refresh-session)
@@ -1116,6 +1263,21 @@
           ((assign-role)         (cmd-assign-role))
           ((user-roles)          (cmd-list-user-roles))
           ((user-permissions)    (cmd-list-user-permissions))
+          ;; label management
+          ((create-label)  (cmd-create-label))
+          ((labels)        (cmd-list-labels))
+          ((delete-label)  (if (null? args)
+                               (printf "Error: delete-label requires a label ID\n")
+                               (cmd-delete-label (car args))))
+          ((label-issue)   (cmd-label-issue))
+          ((unlabel-issue) (cmd-unlabel-issue))
+          ((issue-labels)  (if (null? args)
+                               (printf "Error: issue-labels requires an issue ID\n")
+                               (cmd-issue-labels (car args))))
+          ((label-issues)  (if (null? args)
+                               (printf "Error: label-issues requires a label ID\n")
+                               (cmd-label-issues (car args))))
+
           ((help) (show-help))
           (else (printf "Unknown command: ~A\n\n" command)
                 (show-help))))))
