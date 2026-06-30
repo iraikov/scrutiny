@@ -28,13 +28,15 @@
         srfi-13
         json
         (prefix sqlite3 sqlite3:)
-        scrutiny-lib
-        auth-interface
-        local-auth-provider
-        session-interface
-        db-session-provider
-        project-management
-        label-management)
+         scrutiny-lib
+         auth-interface
+         local-auth-provider
+         session-interface
+         db-session-provider
+         project-management
+         label-management
+         issue-relations
+         advanced-search)
 
 (define (prompt text)
   (printf "~A: " text)
@@ -802,8 +804,8 @@
   (let ((token (load-session-token)))
     (if token
         (with-user-session token "manage_projects"
-          (let* ((project-id (prompt "Project ID"))
-                 (project (get-project project-id)))
+          (let* ((pid (prompt "Project ID"))
+                 (project (get-project pid)))
             (if project
                 (let* ((current-uri (project-repository-uri project))
                        (current-type (project-repository-type project))
@@ -840,7 +842,7 @@
                   
                   (update-project updated-project)
                   (printf "Project repository information updated.\n"))
-                (printf "Project not found: ~A\n" project-id))))
+                (printf "Project not found: ~A\n" pid))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 ;; Command to show project repository activity
@@ -1143,6 +1145,272 @@
                 (printf "Label not found: ~A\n" id))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
+;;; Issue relation commands
+
+(define valid-relation-types
+  '("blocks" "blocked-by" "depends-on" "depended-by" 
+    "duplicates" "duplicated-by" "relates-to"))
+
+(define (cmd-add-relation)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "update_issue"
+          (let* ((source-id (prompt "Source issue ID"))
+                 (target-id (prompt "Target issue ID"))
+                 (source-issue (get-issue source-id))
+                 (target-issue (get-issue target-id)))
+            (if (and source-issue target-issue)
+                (begin
+                  (printf "\nValid relation types:\n")
+                  (for-each
+                   (lambda (t) (printf "  - ~A\n" t))
+                   valid-relation-types)
+                  (let ((type-str (prompt "\nRelation type")))
+                    (if (member type-str valid-relation-types)
+                        (let ((rt (string->relation-type type-str)))
+                          (add-relation source-id target-id rt)
+                          (printf "Relation added: ~A ~A ~A\n" 
+                                  source-id type-str target-id))
+                        (printf "Invalid relation type: ~A\n" type-str))))
+                (printf "Issue not found.\n"))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-remove-relation)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "update_issue"
+          (let* ((relation-id (prompt "Relation ID")))
+            (printf "Are you sure you want to delete relation ~A? (y/n) " relation-id)
+            (flush-output)
+            (let ((response (read-line)))
+              (if (string-ci=? response "y")
+                  (begin
+                    (remove-relation relation-id)
+                    (printf "Relation removed: ~A\n" relation-id))
+                  (printf "Deletion cancelled.\n")))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-issue-relations id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "view_issue"
+          (let ((issue (get-issue id)))
+            (if issue
+                (let ((relations (get-issue-relations id)))
+                  (if (null? relations)
+                      (printf "Issue ~A has no relations.\n" id)
+                      (begin
+                        (printf "Relations for issue ~A:\n\n" id)
+                        (printf "ID                      | Source                 | Relation      | Target\n")
+                        (printf "------------------------+------------------------+---------------+------------------------\n")
+                        (for-each
+                         (lambda (rel)
+                           (let* ((rel-id (issue-relation-id rel))
+                                  (source (issue-relation-source-id rel))
+                                  (target (issue-relation-target-id rel))
+                                  (rtype (relation-type->string (issue-relation-type rel)))
+                                  (is-source? (string=? source id)))
+                             (printf "~A | ~A | ~A | ~A\n"
+                                     (string-pad-right rel-id 23)
+                                     (string-pad-right 
+                                      (if is-source? 
+                                          (string-append source " (this)")
+                                          source)
+                                      23)
+                                     (string-pad-right rtype 14)
+                                     (if is-source? 
+                                         target 
+                                         (string-append target " (this)")))))
+                         relations))))
+                (printf "Issue not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;;; Advanced search commands
+
+(define (cmd-search query-string)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "list_issues"
+          (let* ((criteria (parse-search-query query-string))
+                 (issues (search-issues query-string)))
+            (if (null? issues)
+                (printf "No issues found matching the search criteria.\n")
+                (begin
+                  (printf "Found ~A issue(s):\n\n" (length issues))
+                  (printf "ID                      | Title                   | Status     | Comments\n")
+                  (printf "------------------------+------------------------+------------+----------\n")
+                  (for-each 
+                   (lambda (issue)
+                     (let* ((id (issue-id issue))
+                            (fields (issue-fields issue))
+                            (title (or (alist-ref 'title fields) ""))
+                            (status (or (alist-ref 'status fields) ""))
+                            (comment-count (length (issue-comments issue))))
+                       (printf "~A | ~A | ~A | ~A\n"
+                               (string-pad-right (if (> (string-length id) 23)
+                                                     (string-append (substring id 0 19) "...")
+                                                     id)
+                                                 23)
+                               (string-pad-right (if (> (string-length title) 22)
+                                                     (string-append (substring title 0 19) "...")
+                                                     title)
+                                                 22)
+                               (string-pad-right status 10)
+                               comment-count)))
+                   issues)))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;; Interactive search command with prompts
+(define (cmd-search-interactive)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "list_issues"
+          (printf "\nAdvanced Search\n")
+          (printf "===============\n\n")
+          (printf "Search operators:\n")
+          (printf "  :  equals (e.g., status:open)\n")
+          (printf "  ~~ contains (e.g., title~~bug)\n")
+          (printf "  ^  starts with (e.g., title^feat)\n")
+          (printf "  $  ends with\n")
+          (printf "  >  greater than (e.g., created>2024-01-01)\n")
+          (printf "  <  less than\n")
+          (printf "  >= greater than or equal\n")
+          (printf "  <= less than or equal\n\n")
+          (printf "Searchable fields:\n")
+          (printf "  title, description, status, priority, assignee\n")
+          (printf "  project (by ID or name), label (by ID or name), created (timestamp)\n")
+          (printf "  Or use free text to search in title and description\n\n")
+          (printf "Examples:\n")
+          (printf "  'status:open priority:high'\n")
+          (printf "  'project:myproject status:closed'\n")
+          (printf "  'title~~crash created>1700000000'\n")
+          (printf "  'label:bug'\n\n")
+          (let ((query (prompt "Enter search query (or press Enter to cancel)")))
+            (if (string=? query "")
+                (printf "Search cancelled.\n")
+                (cmd-search query)))))
+        (printf "Not logged in. Please login first with 'login' command.\n")))
+
+;;; Attachment management commands
+
+;; Command to attach a file to a comment
+(define (cmd-attach-file)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "comment_issue"
+          (let* ((comment-id (prompt "Comment ID"))
+                 (filepath (prompt "File path")))
+            (if (not (file-exists? filepath))
+                (printf "File not found: ~A\n" filepath)
+                (let ((comment-exists
+                       (not (null? (sqlite3:map-row
+                                    (lambda (val) val)
+                                    (get-db) "SELECT 1 FROM comments WHERE id = ?"
+                                    comment-id)))))
+                  (if (not comment-exists)
+                      (printf "Comment not found: ~A\n" comment-id)
+                      (begin
+                        (printf "Attaching file: ~A...\n" filepath)
+                        (let ((attachment (file->attachment filepath comment-id)))
+                          (save-attachment attachment)
+                          (printf "File attached successfully.\n")
+                          (printf "  Attachment ID: ~A\n" (attachment-id attachment))
+                          (printf "  Filename: ~A\n" (attachment-filename attachment))
+                          (printf "  Content type: ~A\n" (attachment-content-type attachment))
+                          (printf "  Size: ~A\n"
+                                  (format-file-size (get-attachment-size attachment))))))))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;; Command to view attachment details
+(define (cmd-view-attachment id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "view_issue"
+          (let ((attachment (get-attachment id)))
+            (if attachment
+                (begin
+                  (printf "Attachment ID: ~A\n" (attachment-id attachment))
+                  (printf "Comment ID: ~A\n" (attachment-comment-id attachment))
+                  (printf "Filename: ~A\n" (attachment-filename attachment))
+                  (printf "Content type: ~A\n" (attachment-content-type attachment))
+                  (printf "Size: ~A\n" (format-file-size (get-attachment-size attachment))))
+                (printf "Attachment not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;; Command to download an attachment
+(define (cmd-download-attachment)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "view_issue"
+          (let* ((attachment-id (prompt "Attachment ID"))
+                 (output-path (prompt "Output path (directory or file)"))
+                 (attachment (get-attachment attachment-id)))
+            (if attachment
+                (let ((full-path (attachment->file attachment output-path)))
+                  (printf "Attachment saved to: ~A\n" full-path))
+                (printf "Attachment not found: ~A\n" attachment-id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;; Command to list attachments for a comment
+(define (cmd-comment-attachments)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "view_issue"
+          (let* ((comment-id (prompt "Comment ID"))
+                 (attachments (list-attachments-for-comment comment-id)))
+            (if (null? attachments)
+                (printf "No attachments found for comment ~A\n" comment-id)
+                (begin
+                  (printf "Attachments for comment ~A:\n\n" comment-id)
+                  (printf "ID                      | Filename                | Content Type         | Size\n")
+                  (printf "------------------------+-------------------------+----------------------+----------\n")
+                  (for-each
+                   (lambda (att)
+                     (let* ((id (car att))
+                            (cid (cadr att))
+                            (filename (caddr att))
+                            (content-type (cadddr att))
+                            (full-att (get-attachment id))
+                            (size (if full-att
+                                     (format-file-size (get-attachment-size full-att))
+                                     "Unknown")))
+                       (printf "~A | ~A | ~A | ~A\n"
+                               (string-pad-right (if (> (string-length id) 23)
+                                                   (string-append (substring id 0 20) "...")
+                                                   id)
+                                               23)
+                               (string-pad-right (if (> (string-length filename) 24)
+                                                   (string-append (substring filename 0 21) "...")
+                                                   filename)
+                                               24)
+                               (string-pad-right (if (> (string-length content-type) 21)
+                                                   (string-append (substring content-type 0 18) "...")
+                                                   content-type)
+                                               21)
+                               size)))
+                   attachments)))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+;; Command to delete an attachment
+(define (cmd-delete-attachment id)
+  (let ((token (load-session-token)))
+    (if token
+        (with-user-session token "update_issue"
+          (let ((attachment (get-attachment id)))
+            (if attachment
+                (begin
+                  (printf "Are you sure you want to delete attachment '~A'? (y/n) "
+                          (attachment-filename attachment))
+                  (flush-output)
+                  (let ((response (read-line)))
+                    (if (string-ci=? response "y")
+                        (begin
+                          (delete-attachment id)
+                          (printf "Attachment deleted: ~A\n" id))
+                        (printf "Deletion cancelled.\n"))))
+                (printf "Attachment not found: ~A\n" id))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
 (define (show-help)
   (printf "Scrutiny CLI - Command-line interface for the Scrutiny issue tracker\n\n")
   (printf "Usage: scrutiny-cli.scm <command> [options]\n\n")
@@ -1153,6 +1421,7 @@
   (printf "  update <id>           Update an issue\n")
   (printf "  comment <id> [text]   Add a comment to an issue\n")
   (printf "  delete <id>           Delete an issue\n")
+  (printf "  search [query]        Search issues (interactive if no query)\n")
   (printf "\nUser commands:\n")
   (printf "  login                 Login and create a session\n")
   (printf "  logout                Logout and terminate the session\n")
@@ -1184,7 +1453,7 @@
   (printf "  project-stats         Show statistics for a project\n")
   (printf "  update-project-repo   Update project repository information\n")
   (printf "  project-activity      Show recent activity from the project repository\n")
-  (printf "\nLabel commands:\n")
+   (printf "\nLabel commands:\n")
   (printf "  create-label          Create a new label\n")
   (printf "  labels                List all labels (optionally filtered by project)\n")
   (printf "  delete-label <id>     Delete a label\n")
@@ -1192,6 +1461,16 @@
   (printf "  unlabel-issue         Remove a label from an issue\n")
   (printf "  issue-labels <id>     List labels on an issue\n")
   (printf "  label-issues <id>     List issues with a given label\n")
+  (printf "\nRelation commands:\n")
+  (printf "  add-relation          Add a relation between two issues\n")
+  (printf "  remove-relation       Remove a relation by ID\n")
+  (printf "  issue-relations <id>  List relations for an issue\n")
+  (printf "\nAttachment commands:\n")
+  (printf "  attach-file           Attach a file to a comment\n")
+  (printf "  view-attachment <id>  View attachment details\n")
+  (printf "  download-attachment   Download an attachment to a file\n")
+  (printf "  comment-attachments   List attachments for a comment\n")
+  (printf "  delete-attachment <id> Delete an attachment\n")
   (printf "\nGeneral commands:\n")
   (printf "  help                  Show this help message\n"))
 
@@ -1204,6 +1483,8 @@
   (init-session) ; Initialize session management
   (init-project-db (get-db))
   (init-label-db (get-db))
+  (init-relation-db (get-db))
+  (init-search-db (get-db))
   
   ;; Auto-refresh session when commands are run
   (maybe-refresh-session)
@@ -1224,11 +1505,14 @@
           ((comment) (if (null? args)
                          (printf "Error: comment command requires an issue ID\n")
                          (cmd-comment (car args) (if (null? (cdr args)) #f (cadr args)))))
-          ((delete) (if (null? args)
-                        (printf "Error: delete command requires an issue ID\n")
-                        (cmd-delete (car args))))
-          
-          ;; Project management
+           ((delete) (if (null? args)
+                         (printf "Error: delete command requires an issue ID\n")
+                         (cmd-delete (car args))))
+           ((search) (if (null? args)
+                         (cmd-search-interactive)
+                         (cmd-search (string-join args " "))))
+           
+           ;; Project management
           ((projects)           (cmd-list-projects))
           ((my-projects)        (cmd-my-projects))
           ((my-issues)          (cmd-my-issues))
@@ -1263,22 +1547,39 @@
           ((assign-role)         (cmd-assign-role))
           ((user-roles)          (cmd-list-user-roles))
           ((user-permissions)    (cmd-list-user-permissions))
-          ;; label management
-          ((create-label)  (cmd-create-label))
-          ((labels)        (cmd-list-labels))
-          ((delete-label)  (if (null? args)
-                               (printf "Error: delete-label requires a label ID\n")
-                               (cmd-delete-label (car args))))
-          ((label-issue)   (cmd-label-issue))
-          ((unlabel-issue) (cmd-unlabel-issue))
-          ((issue-labels)  (if (null? args)
-                               (printf "Error: issue-labels requires an issue ID\n")
-                               (cmd-issue-labels (car args))))
-          ((label-issues)  (if (null? args)
-                               (printf "Error: label-issues requires a label ID\n")
-                               (cmd-label-issues (car args))))
+           ;; label management
+           ((create-label)  (cmd-create-label))
+           ((labels)        (cmd-list-labels))
+           ((delete-label)  (if (null? args)
+                                (printf "Error: delete-label requires a label ID\n")
+                                (cmd-delete-label (car args))))
+           ((label-issue)   (cmd-label-issue))
+           ((unlabel-issue) (cmd-unlabel-issue))
+           ((issue-labels)  (if (null? args)
+                                (printf "Error: issue-labels requires an issue ID\n")
+                                (cmd-issue-labels (car args))))
+           ((label-issues)  (if (null? args)
+                                (printf "Error: label-issues requires a label ID\n")
+                                (cmd-label-issues (car args))))
+           ;; relation management
+           ((add-relation)     (cmd-add-relation))
+           ((remove-relation)  (cmd-remove-relation))
+           ((issue-relations)  (if (null? args)
+                                   (printf "Error: issue-relations requires an issue ID\n")
+                                   (cmd-issue-relations (car args))))
+           
+           ;; attachment management
+           ((attach-file)      (cmd-attach-file))
+           ((view-attachment)  (if (null? args)
+                                   (printf "Error: view-attachment requires an attachment ID\n")
+                                   (cmd-view-attachment (car args))))
+           ((download-attachment) (cmd-download-attachment))
+           ((comment-attachments) (cmd-comment-attachments))
+           ((delete-attachment)  (if (null? args)
+                                     (printf "Error: delete-attachment requires an attachment ID\n")
+                                     (cmd-delete-attachment (car args))))
 
-          ((help) (show-help))
+           ((help) (show-help))
           (else (printf "Unknown command: ~A\n\n" command)
                 (show-help))))))
 

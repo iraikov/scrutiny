@@ -3,6 +3,8 @@
 (import scheme
         (chicken base)
         (chicken file)
+        (chicken pathname)
+        (chicken io)
         (chicken time)
         (chicken format)
         (chicken string)
@@ -10,11 +12,13 @@
         srfi-1
         srfi-13
         test
-        scrutiny-lib
-        credentials
-        project-management
-        label-management
-        )
+         scrutiny-lib
+         credentials
+         project-management
+         label-management
+         issue-relations
+         advanced-search
+         )
 
 ;;; --------------------------------------------------------------------------
 ;;; Test DB setup
@@ -30,7 +34,31 @@
   ;; Project + credential tables
   (init-project-db (get-db))
   ;; Label tables
-  (init-label-db (get-db)))
+  (init-label-db (get-db))
+  ;; Issue-relation tables
+  (init-relation-db (get-db))
+  ;; Search indices
+  (init-search-db (get-db)))
+
+;;; --------------------------------------------------------------------------
+;;; Test DB setup
+;;; --------------------------------------------------------------------------
+
+;; Use a temporary file so we get a fresh DB each run.
+(define test-db-file (format "/tmp/scrutiny-test-~A.db" (current-seconds)))
+
+(define (setup-test-db!)
+  (ensure-db test-db-file)
+  ;; Core issue/comment tables
+  ;; (already created by ensure-db -> init-db)
+  ;; Project + credential tables
+  (init-project-db (get-db))
+  ;; Label tables
+  (init-label-db (get-db))
+  ;; Issue-relation tables
+  (init-relation-db (get-db))
+  ;; Search indices
+  (init-search-db (get-db)))
 
 (define (teardown-test-db!)
   (*db-file* "scrutiny.db")
@@ -420,6 +448,525 @@
       (test "issue-labels cleared" '() (get-issue-labels iid)))))
 
 (test-end "label-management")
+
+;;; --------------------------------------------------------------------------
+;;; Issue-relation tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "issue-relations")
+
+(define (make-test-issue label)
+  (let ((iss (make-issue (string-append "iss-rel-" label "-" (generate-id))
+                         (current-seconds)
+                         (list (cons 'title label) (cons 'status "open"))
+                         '())))
+    (save-issue iss)
+    iss))
+
+;; -- relation-type ADT -------------------------------------------------------
+
+(test-group "relation-type ADT"
+  (test "blocks is relation-type?" #t (relation-type? (blocks)))
+  (test "blocked-by is relation-type?" #t (relation-type? (blocked-by)))
+  (test "depends-on is relation-type?" #t (relation-type? (depends-on)))
+  (test "depended-by is relation-type?" #t (relation-type? (depended-by)))
+  (test "duplicates is relation-type?" #t (relation-type? (duplicates)))
+  (test "duplicated-by is relation-type?" #t (relation-type? (duplicated-by)))
+  (test "relates-to is relation-type?" #t (relation-type? (relates-to))))
+
+;; -- relation-type->string / string->relation-type round-trips ---------------
+
+(test-group "relation-type string round-trip"
+  (for-each
+   (lambda (pair)
+     (let ((rt  (car pair))
+           (str (cdr pair)))
+       (test (string-append "->string: " str) str (relation-type->string rt))
+       (test (string-append "string->: " str) str
+             (relation-type->string (string->relation-type str)))))
+   (list (cons (blocks)        "blocks")
+         (cons (blocked-by)    "blocked-by")
+         (cons (depends-on)    "depends-on")
+         (cons (depended-by)   "depended-by")
+         (cons (duplicates)    "duplicates")
+         (cons (duplicated-by) "duplicated-by")
+         (cons (relates-to)    "relates-to"))))
+
+;; -- add-relation ------------------------------------------------------------
+
+(test-group "add-relation"
+  (let* ((src (make-test-issue "src-add"))
+         (tgt (make-test-issue "tgt-add"))
+         (rel (add-relation (issue-id src) (issue-id tgt) (blocks))))
+    (test "returns issue-relation?" #t (issue-relation? rel))
+    (test "id starts with rel-" #t (string-prefix? "rel-" (issue-relation-id rel)))
+    (test "source-id correct" (issue-id src) (issue-relation-source-id rel))
+    (test "target-id correct" (issue-id tgt) (issue-relation-target-id rel))
+    (test "type correct" "blocks" (relation-type->string (issue-relation-type rel)))
+    (test "timestamp set" #t (> (issue-relation-created-timestamp rel) 0))))
+
+;; -- get-relations-by-source -------------------------------------------------
+
+(test-group "get-relations-by-source"
+  (let* ((src  (make-test-issue "src-by-source"))
+         (tgt1 (make-test-issue "tgt-by-source-1"))
+         (tgt2 (make-test-issue "tgt-by-source-2"))
+         (sid  (issue-id src)))
+    (add-relation sid (issue-id tgt1) (depends-on))
+    (add-relation sid (issue-id tgt2) (relates-to))
+    (let ((rels (get-relations-by-source sid)))
+      (test "returns 2 relations" 2 (length rels))
+      (test "all have correct source" #t
+            (every (lambda (r) (string=? (issue-relation-source-id r) sid))
+                   rels)))))
+
+;; -- get-relations-by-target -------------------------------------------------
+
+(test-group "get-relations-by-target"
+  (let* ((src1 (make-test-issue "src-by-target-1"))
+         (src2 (make-test-issue "src-by-target-2"))
+         (tgt  (make-test-issue "tgt-by-target"))
+         (tid  (issue-id tgt)))
+    (add-relation (issue-id src1) tid (blocks))
+    (add-relation (issue-id src2) tid (duplicates))
+    (let ((rels (get-relations-by-target tid)))
+      (test "returns 2 relations" 2 (length rels))
+      (test "all have correct target" #t
+            (every (lambda (r) (string=? (issue-relation-target-id r) tid))
+                   rels)))))
+
+;; -- get-issue-relations (bidirectional) -------------------------------------
+
+(test-group "get-issue-relations bidirectional"
+  (let* ((pivot (make-test-issue "pivot"))
+         (other1 (make-test-issue "other-bidir-1"))
+         (other2 (make-test-issue "other-bidir-2"))
+         (pid    (issue-id pivot)))
+    ;; pivot is source of one relation and target of another
+    (add-relation pid (issue-id other1) (blocked-by))
+    (add-relation (issue-id other2) pid (depended-by))
+    (let ((rels (get-issue-relations pid)))
+      (test "returns both directions" 2 (length rels)))))
+
+;; -- remove-relation ---------------------------------------------------------
+
+(test-group "remove-relation"
+  (let* ((src (make-test-issue "src-remove"))
+         (tgt (make-test-issue "tgt-remove"))
+         (rel (add-relation (issue-id src) (issue-id tgt) (relates-to)))
+         (rid (issue-relation-id rel)))
+    (remove-relation rid)
+    (let ((rels (get-relations-by-source (issue-id src))))
+      (test "relation removed" #f
+            (any (lambda (r) (string=? (issue-relation-id r) rid)) rels)))))
+
+;; -- delete-issue-relations (cascade) ----------------------------------------
+
+(test-group "delete-issue-relations"
+  (let* ((hub    (make-test-issue "hub-cascade"))
+         (spoke1 (make-test-issue "spoke-cascade-1"))
+         (spoke2 (make-test-issue "spoke-cascade-2"))
+         (hid    (issue-id hub)))
+    (add-relation hid (issue-id spoke1) (blocks))
+    (add-relation (issue-id spoke2) hid (depends-on))
+    (delete-issue-relations hid)
+    (test "all source relations cleared" '() (get-relations-by-source hid))
+    (test "all target relations cleared" '() (get-relations-by-target hid))))
+
+(test-end "issue-relations")
+
+;;; --------------------------------------------------------------------------
+;;; Advanced search tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "advanced-search")
+
+;; Helper to create test issues for search
+(define (make-search-test-issue title status priority)
+  (let ((iss (make-issue (string-append "iss-search-" (generate-id))
+                        (current-seconds)
+                        `((title . ,title)
+                          (status . ,status)
+                          (priority . ,priority))
+                        '())))
+    (save-issue iss)
+    iss))
+
+;; -- parse-search-query ------------------------------------------------------
+
+(test-group "parse-search-query"
+  (test "empty string returns empty list" '() (parse-search-query ""))
+  (test "whitespace string returns empty list" '() (parse-search-query "   "))
+  
+  (let ((criteria (parse-search-query "status:open")))
+    (test "single criterion parsed" 1 (length criteria))
+    (test "field is 'status" 'status (search-criterion-field (car criteria)))
+    (test "value is 'open" "open" (search-criterion-value (car criteria)))
+    (test "operator is 'equals" 'equals (search-criterion-operator (car criteria))))
+  
+  (let ((criteria (parse-search-query "title~bug")))
+    (test "contains operator parsed" 'contains (search-criterion-operator (car criteria))))
+  
+  (let ((criteria (parse-search-query "priority>high")))
+    (test "gt operator parsed" 'gt (search-criterion-operator (car criteria))))
+  
+  (let ((criteria (parse-search-query "created>=12345")))
+    (test "gte operator parsed" 'gte (search-criterion-operator (car criteria))))
+  
+  (let ((criteria (parse-search-query "status:open priority:high")))
+    (test "multiple criteria parsed" 2 (length criteria))))
+
+;; -- search-issues-by-field --------------------------------------------------
+
+(test-group "search-issues-by-field"
+  ;; Create some test issues
+  (let* ((iss1 (make-search-test-issue "Bug in login" "open" "high"))
+         (iss2 (make-search-test-issue "Feature request" "closed" "low"))
+         (iss3 (make-search-test-issue "Bug in logout" "open" "medium"))
+         (iid1 (issue-id iss1))
+         (iid2 (issue-id iss2))
+         (iid3 (issue-id iss3)))
+    
+    ;; Search by status
+    (let ((results (search-issues-by-field 'status "open")))
+      (test "find open issues" 2 (length results))
+      (test "correct issue found (1)" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "correct issue found (3)" #t (any (lambda (i) (string=? (issue-id i) iid3)) results)))
+    
+    ;; Search by priority
+    (let ((results (search-issues-by-field 'priority "high")))
+      (test "find high priority" 1 (length results))
+      (test "correct issue found" iid1 (issue-id (car results))))
+    
+    ;; Search by status with closed
+    (let ((results (search-issues-by-field 'status "closed")))
+      (test "find closed issues" 1 (length results))
+      (test "correct closed issue" iid2 (issue-id (car results))))))
+
+;; -- search-issues with contains operator -----------------------------------
+
+(test-group "search-issues contains"
+  ;; Create issues with specific titles
+  (let* ((iss1 (make-search-test-issue "Critical database error" "open" "high"))
+         (iss2 (make-search-test-issue "Database connection slow" "open" "medium"))
+         (iss3 (make-search-test-issue "UI rendering bug" "closed" "low"))
+         (iid1 (issue-id iss1))
+         (iid2 (issue-id iss2))
+         (iid3 (issue-id iss3)))
+    
+    ;; Search for "database" in title (case insensitive in practice)
+    (let ((results (search-issues "title~Database")))
+      (test "find database-related issues" 2 (length results))
+      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "issue 2 found" #t (any (lambda (i) (string=? (issue-id i) iid2)) results))
+      (test "issue 3 not found" #f (any (lambda (i) (string=? (issue-id i) iid3)) results)))))
+
+;; -- search-issues with combined criteria ----------------------------------
+
+(test-group "search-issues combined criteria"
+  (let* ((iss1 (make-search-test-issue "Bug report" "open" "high"))
+         (iss2 (make-search-test-issue "Bug report" "closed" "high"))
+         (iss3 (make-search-test-issue "Feature request" "open" "high"))
+         (iid1 (issue-id iss1))
+         (iid2 (issue-id iss2))
+         (iid3 (issue-id iss3)))
+    
+    ;; Search for open high priority bugs
+    (let ((results (search-issues "status:open priority:high")))
+      (test "find open high priority" 2 (length results))
+      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "issue 3 found" #t (any (lambda (i) (string=? (issue-id i) iid3)) results)))))
+
+;; -- search-issues by project ------------------------------------------------
+
+(test-group "search-issues by project"
+  (let* ((p (create-project "SearchTest" "Testing search" uid1))
+         (pid (project-id p))
+         (iss1 (make-search-test-issue "Project issue 1" "open" "medium"))
+         (iss2 (make-search-test-issue "Project issue 2" "open" "low"))
+         (iss3 (make-search-test-issue "Unrelated issue" "open" "high"))
+         (iid1 (issue-id iss1))
+         (iid2 (issue-id iss2)))
+    
+    ;; Assign issues to project
+    (assign-issue-to-project iid1 pid)
+    (assign-issue-to-project iid2 pid)
+    
+    ;; Search by project
+    (let ((results (search-issues (string-append "project:" pid))))
+      (test "find issues in project" 2 (length results))
+      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "issue 2 found" #t (any (lambda (i) (string=? (issue-id i) iid2)) results)))))
+
+;; -- search-issues by label --------------------------------------------------
+
+(test-group "search-issues by label"
+  (let* ((lbl (create-label "search-label" "#ff0000"))
+         (lid (label-id lbl))
+         (iss1 (make-search-test-issue "Labeled issue" "open" "high"))
+         (iss2 (make-search-test-issue "Another labeled" "open" "medium"))
+         (iss3 (make-search-test-issue "No label" "open" "low"))
+         (iid1 (issue-id iss1))
+         (iid2 (issue-id iss2)))
+    
+    ;; Add labels
+    (add-label-to-issue iid1 lid)
+    (add-label-to-issue iid2 lid)
+    
+    ;; Search by label
+    (let ((results (search-issues (string-append "label:" lid))))
+      (test "find issues with label" 2 (length results))
+      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "issue 2 found" #t (any (lambda (i) (string=? (issue-id i) iid2)) results)))))
+
+(test-end "advanced-search")
+
+;;; --------------------------------------------------------------------------
+;;; Attachment management tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "attachment-management")
+
+;; Helper to create a test file
+(define (create-temp-file content filename)
+  (let ((path (make-pathname "/tmp" filename)))
+    (with-output-to-file path
+      (lambda () (write-string content)))
+    path))
+
+;; Helper to create a test issue with a comment
+(define (make-test-issue-with-comment)
+  (let* ((issue-id (string-append "iss-attach-" (generate-id)))
+         (comment-id (string-append "comm-" (generate-id)))
+         (issue (make-issue issue-id
+                            (current-seconds)
+                            '((title . "Test issue for attachments")
+                              (status . "open"))
+                            '())))
+    (save-issue issue)
+    ;; Manually insert a comment since we need the comment to exist
+    ;; before we can attach files to it
+    (sqlite3:execute (get-db) "
+      INSERT INTO comments (id, issue_id, parent_id, author, timestamp, body, attachments)
+      VALUES (?, ?, NULL, ?, ?, ?, ?)"
+      comment-id
+      issue-id
+      "test-user"
+      (current-seconds)
+      "Test comment"
+      "[]")
+    (values issue-id comment-id)))
+
+;; -- guess-content-type ----------------------------------------------------
+
+(test-group "guess-content-type"
+  (test "txt file" "text/plain" (guess-content-type "file.txt"))
+  (test "html file" "text/html" (guess-content-type "page.html"))
+  (test "jpg file" "image/jpeg" (guess-content-type "photo.jpg"))
+  (test "unknown extension" "application/octet-stream" (guess-content-type "file.xyz"))
+  (test "no extension" "application/octet-stream" (guess-content-type "Makefile"))
+  (test "uppercase extension" "image/png" (guess-content-type "IMAGE.PNG")))
+
+;; -- file->attachment -------------------------------------------------------
+
+(test-group "file->attachment"
+  (let* ((content "Hello, World!")
+         (temp-file (create-temp-file content "test-attach.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let ((attachment (file->attachment temp-file comment-id)))
+            (test "returns attachment record" #t (attachment? attachment))
+            (test "comment-id set" comment-id (attachment-comment-id attachment))
+            (test "filename correct" "test-attach.txt" (attachment-filename attachment))
+            (test "content-type detected" "text/plain" (attachment-content-type attachment))
+            (test "data is base64 encoded" #t (string? (attachment-data attachment)))
+            (test "data is non-empty" #t (> (string-length (attachment-data attachment)) 0)))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- save-attachment --------------------------------------------------------
+
+(test-group "save-attachment"
+  (let* ((content "Test content for saving")
+         (temp-file (create-temp-file content "save-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (saved (save-attachment att)))
+            (test "returns attachment record" #t (attachment? saved))
+            (test "id preserved" (attachment-id att) (attachment-id saved))
+            (test "stored in database" #t
+                  (let ((rows (sqlite3:map-row (lambda (id) id) (get-db)
+                               "SELECT 1 FROM attachments WHERE id = ?"
+                               (attachment-id att))))
+                    (not (null? rows)))))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- get-attachment ---------------------------------------------------------
+
+(test-group "get-attachment"
+  (let* ((content "Content for retrieval test")
+         (temp-file (create-temp-file content "get-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (saved (save-attachment att))
+                 (retrieved (get-attachment (attachment-id att))))
+            (test "retrieved record" #t (attachment? retrieved))
+            (test "id matches" (attachment-id saved) (attachment-id retrieved))
+            (test "comment-id matches" (attachment-comment-id saved) (attachment-comment-id retrieved))
+            (test "filename matches" (attachment-filename saved) (attachment-filename retrieved))
+            (test "content-type matches" (attachment-content-type saved) (attachment-content-type retrieved))
+            (test "data matches" (attachment-data saved) (attachment-data retrieved))
+            (test "non-existent returns #f" #f (get-attachment "no-such-id")))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- get-attachment-metadata ------------------------------------------------
+
+(test-group "get-attachment-metadata"
+  (let* ((content "Content for metadata test")
+         (temp-file (create-temp-file content "meta-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (saved (save-attachment att))
+                 (meta (get-attachment-metadata (attachment-id att))))
+            (test "returns list" #t (list? meta))
+            (test "has 4 elements" 4 (length meta))
+            (test "id correct" (attachment-id att) (list-ref meta 0))
+            (test "comment-id correct" comment-id (list-ref meta 1))
+            (test "filename correct" "meta-test.txt" (list-ref meta 2))
+            (test "content-type correct" "text/plain" (list-ref meta 3))
+            (test "non-existent returns #f" #f (get-attachment-metadata "no-such-id")))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- delete-attachment ------------------------------------------------------
+
+(test-group "delete-attachment"
+  (let* ((content "Content to be deleted")
+         (temp-file (create-temp-file content "delete-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (saved (save-attachment att))
+                 (id (attachment-id att)))
+            (test "delete returns #t" #t (delete-attachment id))
+            (test "attachment removed" #f (get-attachment id))
+            (test "delete non-existent returns #f" #f (delete-attachment "no-such-id")))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- list-attachments-for-comment -----------------------------------------
+
+(test-group "list-attachments-for-comment"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+    ;; Create multiple attachments for the same comment
+    (let* ((content1 "First file content")
+           (content2 "Second file content")
+           (temp-file1 (create-temp-file content1 "first.txt"))
+           (temp-file2 (create-temp-file content2 "second.txt")))
+      (dynamic-wind
+        (lambda () #f)
+        (lambda ()
+          (let* ((att1 (save-attachment (file->attachment temp-file1 comment-id)))
+                 (att2 (save-attachment (file->attachment temp-file2 comment-id)))
+                 (attachments (list-attachments-for-comment comment-id)))
+            (test "returns list" #t (list? attachments))
+            (test "has 2 attachments" 2 (length attachments))
+            (test "contains first attachment" #t
+                  (any (lambda (a) (string=? (car a) (attachment-id att1))) attachments))
+            (test "contains second attachment" #t
+                  (any (lambda (a) (string=? (car a) (attachment-id att2))) attachments))
+            (test "sorted by filename" #t
+                  (let ((fnames (map caddr attachments)))
+                    (string<=? (car fnames) (cadr fnames))))))
+        (lambda ()
+          (when (file-exists? temp-file1) (delete-file temp-file1))
+          (when (file-exists? temp-file2) (delete-file temp-file2)))))
+    ;; Test empty list
+    (let-values (((issue-id2 comment-id2) (make-test-issue-with-comment)))
+      (test "empty comment returns empty list" '() (list-attachments-for-comment comment-id2)))))
+
+;; -- attachment->file ------------------------------------------------------
+
+(test-group "attachment->file"
+  (let* ((original-content "This is the original file content that should be preserved exactly.")
+         (temp-file (create-temp-file original-content "roundtrip-test.txt"))
+         (output-path "/tmp/test-attachment-output"))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (saved (save-attachment att))
+                 (downloaded-path (attachment->file saved output-path))
+                 (retrieved-content (with-input-from-file downloaded-path read-string)))
+            (test "file created" #t (file-exists? downloaded-path))
+            (test "filename preserved" "roundtrip-test.txt" (pathname-strip-directory downloaded-path))
+            (test "content matches" original-content retrieved-content))))
+      (lambda ()
+        (when (file-exists? temp-file) (delete-file temp-file))
+        (let ((output-file (make-pathname output-path "roundtrip-test.txt")))
+          (when (file-exists? output-file) (delete-file output-file)))))))
+
+;; -- get-attachment-size ----------------------------------------------------
+
+(test-group "get-attachment-size"
+  (let* ((content "Size test content - exactly this many bytes")
+         (temp-file (create-temp-file content "size-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+          (let* ((att (file->attachment temp-file comment-id))
+                 (size (get-attachment-size att)))
+            (test "size is reasonable" #t (and (> size 0) (< size (* 2 (string-length content)))))
+            (test "size reflects content" #t (>= size (string-length content))))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+;; -- error handling --------------------------------------------------------
+
+(test-group "attachment error handling"
+  ;; Non-existent file
+  (test "file->attachment signals error on missing file" 'error
+        (condition-case (file->attachment "/nonexistent/path/file.txt" "comment-id")
+          (e (exn) 'error)))
+
+  ;; Non-existent comment
+  (let* ((content "Test content")
+         (temp-file (create-temp-file content "error-test.txt")))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (test "save-attachment signals error on missing comment" 'error
+              (let ((att (file->attachment temp-file "nonexistent-comment-id")))
+                (condition-case (save-attachment att)
+                  (e (exn) 'error)))))
+      (lambda ()
+        (when (file-exists? temp-file)
+          (delete-file temp-file))))))
+
+(test-end "attachment-management")
 
 ;;; --------------------------------------------------------------------------
 ;;; Cleanup

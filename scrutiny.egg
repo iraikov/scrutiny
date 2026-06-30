@@ -41,14 +41,24 @@
              (extension label-management (csc-options "-O3" "-d1")
                         (component-dependencies
                          "scrutiny-lib"))
-             (program scrutiny
+              (extension issue-relations (csc-options "-O3" "-d1")
+                         (component-dependencies
+                          "scrutiny-lib"))
+              (extension advanced-search (csc-options "-O3" "-d1")
+                         (component-dependencies
+                          "scrutiny-lib"
+                          "label-management"
+                          "project-management"))
+              (program scrutiny
                       (source "scrutiny-cli.scm")
-                      (component-dependencies
-                       "scrutiny-lib"
-                       "db-session-provider"
-                       "local-auth-provider"
-                       "project-management"
-                       "label-management")
+                       (component-dependencies
+                        "scrutiny-lib"
+                        "db-session-provider"
+                        "local-auth-provider"
+                        "project-management"
+                        "label-management"
+                        "issue-relations"
+                        "advanced-search")
                       (csc-options "-O3" "-d1"))
  )
 
