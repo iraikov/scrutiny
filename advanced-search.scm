@@ -142,8 +142,8 @@
      (values "EXISTS (SELECT 1 FROM project_issues WHERE project_issues.issue_id = issues.id AND project_issues.project_id = ?)"
              (list value)))
     ((contains)
-     (values "EXISTS (SELECT 1 FROM project_issues pi JOIN projects p ON pi.project_id = p.id WHERE pi.issue_id = issues.id AND p.name LIKE ? ESCAPE '\')"
-             (list (format "%~~~a%%" (escape-like-pattern value)))))
+     (values "EXISTS (SELECT 1 FROM project_issues pi JOIN projects p ON pi.project_id = p.id WHERE pi.issue_id = issues.id AND p.name LIKE ? ESCAPE '\\')"
+             (list (format "%~a%" (escape-like-pattern value)))))
     (else
      (values "EXISTS (SELECT 1 FROM project_issues WHERE project_issues.issue_id = issues.id AND project_issues.project_id = ?)"
              (list value)))))
@@ -155,8 +155,8 @@
      (values "EXISTS (SELECT 1 FROM issue_labels WHERE issue_labels.issue_id = issues.id AND issue_labels.label_id = ?)"
              (list value)))
     ((contains)
-     (values "EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON il.label_id = l.id WHERE il.issue_id = issues.id AND l.name LIKE ? ESCAPE '\')"
-             (list (format "%~~~a%%" (escape-like-pattern value)))))
+     (values "EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON il.label_id = l.id WHERE il.issue_id = issues.id AND l.name LIKE ? ESCAPE '\\')"
+             (list (format "%~a%" (escape-like-pattern value)))))
     (else
      (values "EXISTS (SELECT 1 FROM issue_labels WHERE issue_labels.issue_id = issues.id AND issue_labels.label_id = ?)"
              (list value)))))
@@ -182,9 +182,9 @@
        (handle-label-criterion op value))
       ;; Text search across title and description
       ((eq? field 'text)
-       (values "(json_extract(fields, '$.title') LIKE ? ESCAPE '\' OR json_extract(fields, '$.description') LIKE ? ESCAPE '\')"
-               (list (format "%~~~a%%" (escape-like-pattern value))
-                     (format "%~~~a%%" (escape-like-pattern value)))))
+       (values "(json_extract(fields, '$.title') LIKE ? ESCAPE '\\' OR json_extract(fields, '$.description') LIKE ? ESCAPE '\\')"
+               (list (format "%~a%" (escape-like-pattern value))
+                     (format "%~a%" (escape-like-pattern value)))))
       ;; Numeric comparisons for timestamp
       ((eq? field 'created)
        (case op
@@ -202,14 +202,14 @@
             (values (format "json_extract(fields, '~a') = ?" json-path)
                     (list value)))
            ((contains)
-            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\'" json-path)
-                    (list (format "%~~~a%%" (escape-like-pattern value)))))
+            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\\'" json-path)
+                    (list (format "%~a%" (escape-like-pattern value)))))
            ((starts-with)
-            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\'" json-path)
-                    (list (format "~a%%" (escape-like-pattern value)))))
+            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\\'" json-path)
+                    (list (format "~a%" (escape-like-pattern value)))))
            ((ends-with)
-            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\'" json-path)
-                    (list (format "%%~a" (escape-like-pattern value)))))
+            (values (format "json_extract(fields, '~a') LIKE ? ESCAPE '\\'" json-path)
+                    (list (format "%~a" (escape-like-pattern value)))))
            ((gt)
             (values (format "json_extract(fields, '~a') > ?" json-path)
                     (list value)))

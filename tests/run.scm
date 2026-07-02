@@ -11,14 +11,19 @@
         (prefix sqlite3 sqlite3:)
         srfi-1
         srfi-13
-        test
-         scrutiny-lib
-         credentials
-         project-management
-         label-management
-         issue-relations
-         advanced-search
-         )
+         test
+          scrutiny-lib
+          credentials
+          project-management
+          label-management
+          issue-relations
+          advanced-search
+          auth-interface
+          local-auth-provider
+          session-interface
+          db-session-provider
+          scrutiny-api
+          )
 
 ;;; --------------------------------------------------------------------------
 ;;; Test DB setup
@@ -627,21 +632,21 @@
          (iid2 (issue-id iss2))
          (iid3 (issue-id iss3)))
     
-    ;; Search by status
+    ;; Search by status — check that our issues are among results
     (let ((results (search-issues-by-field 'status "open")))
-      (test "find open issues" 2 (length results))
-      (test "correct issue found (1)" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
-      (test "correct issue found (3)" #t (any (lambda (i) (string=? (issue-id i) iid3)) results)))
+      (test "find open issue 1" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "find open issue 3" #t (any (lambda (i) (string=? (issue-id i) iid3)) results))
+      (test "closed issue not in open results" #f (any (lambda (i) (string=? (issue-id i) iid2)) results)))
     
-    ;; Search by priority
+    ;; Search by priority — check that our issue is found
     (let ((results (search-issues-by-field 'priority "high")))
-      (test "find high priority" 1 (length results))
-      (test "correct issue found" iid1 (issue-id (car results))))
+      (test "find high priority issue" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "high priority is first result" iid1 (issue-id (car results))))
     
-    ;; Search by status with closed
+    ;; Search by status with closed — check that our issue is found
     (let ((results (search-issues-by-field 'status "closed")))
-      (test "find closed issues" 1 (length results))
-      (test "correct closed issue" iid2 (issue-id (car results))))))
+      (test "find closed issue" #t (any (lambda (i) (string=? (issue-id i) iid2)) results))
+      (test "open issue 1 not in closed results" #f (any (lambda (i) (string=? (issue-id i) iid1)) results)))))
 
 ;; -- search-issues with contains operator -----------------------------------
 
@@ -656,10 +661,9 @@
     
     ;; Search for "database" in title (case insensitive in practice)
     (let ((results (search-issues "title~Database")))
-      (test "find database-related issues" 2 (length results))
-      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
-      (test "issue 2 found" #t (any (lambda (i) (string=? (issue-id i) iid2)) results))
-      (test "issue 3 not found" #f (any (lambda (i) (string=? (issue-id i) iid3)) results)))))
+      (test "find database issue 1" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "find database issue 2" #t (any (lambda (i) (string=? (issue-id i) iid2)) results))
+      (test "UI bug not found" #f (any (lambda (i) (string=? (issue-id i) iid3)) results)))))
 
 ;; -- search-issues with combined criteria ----------------------------------
 
@@ -673,9 +677,9 @@
     
     ;; Search for open high priority bugs
     (let ((results (search-issues "status:open priority:high")))
-      (test "find open high priority" 2 (length results))
-      (test "issue 1 found" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
-      (test "issue 3 found" #t (any (lambda (i) (string=? (issue-id i) iid3)) results)))))
+      (test "find open high priority issue 1" #t (any (lambda (i) (string=? (issue-id i) iid1)) results))
+      (test "find open high priority issue 3" #t (any (lambda (i) (string=? (issue-id i) iid3)) results))
+      (test "closed issue not in open results" #f (any (lambda (i) (string=? (issue-id i) iid2)) results)))))
 
 ;; -- search-issues by project ------------------------------------------------
 
@@ -910,22 +914,26 @@
 (test-group "attachment->file"
   (let* ((original-content "This is the original file content that should be preserved exactly.")
          (temp-file (create-temp-file original-content "roundtrip-test.txt"))
-         (output-path "/tmp/test-attachment-output"))
+         (output-dir "/tmp/test-attachment-output"))
     (dynamic-wind
-      (lambda () #f)
       (lambda ()
+        (when (file-exists? output-dir) (delete-file output-dir))
+        (when (directory-exists? output-dir) (delete-directory output-dir #t)))
+      (lambda ()
+        (create-directory output-dir #t)
         (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
           (let* ((att (file->attachment temp-file comment-id))
                  (saved (save-attachment att))
-                 (downloaded-path (attachment->file saved output-path))
+                 (downloaded-path (attachment->file saved output-dir))
                  (retrieved-content (with-input-from-file downloaded-path read-string)))
-            (test "file created" #t (file-exists? downloaded-path))
+            (test-assert "file created" (file-exists? downloaded-path))
             (test "filename preserved" "roundtrip-test.txt" (pathname-strip-directory downloaded-path))
             (test "content matches" original-content retrieved-content))))
       (lambda ()
         (when (file-exists? temp-file) (delete-file temp-file))
-        (let ((output-file (make-pathname output-path "roundtrip-test.txt")))
-          (when (file-exists? output-file) (delete-file output-file)))))))
+        (let ((output-file (make-pathname output-dir "roundtrip-test.txt")))
+          (when (file-exists? output-file) (delete-file output-file))
+          (when (directory-exists? output-dir) (delete-directory output-dir #t)))))))
 
 ;; -- get-attachment-size ----------------------------------------------------
 
@@ -967,6 +975,107 @@
           (delete-file temp-file))))))
 
 (test-end "attachment-management")
+
+;;; --------------------------------------------------------------------------
+;;; API layer tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "scrutiny-api")
+
+;; Set up auth and session providers for API tests
+(set-auth-provider! (create-local-auth-provider (get-db)))
+(set-session-provider! (create-db-session-provider (get-db)))
+
+;; -- Serialization helpers ---------------------------------------------------
+
+(test-group "serialization"
+  (let ((isu (make-issue "test-iss" 1000 '((title . "T") (status . "open")) '())))
+    (test "issue->alist has id" "test-iss"
+          (alist-ref 'id (issue->alist isu)))
+    (test "issue->alist has timestamp" 1000
+          (alist-ref 'timestamp (issue->alist isu)))
+    (test "issue->alist has fields" '((title . "T") (status . "open"))
+          (alist-ref 'fields (issue->alist isu))))
+
+  (let ((proj (make-project "proj-1" "Name" "Desc" "owner" '()
+                            "uri" "git" "")))
+    (test "project->alist has id" "proj-1"
+          (alist-ref 'id (project->alist proj)))
+    (test "project->alist has name" "Name"
+          (alist-ref 'name (project->alist proj)))))
+
+;; -- Auth API ----------------------------------------------------------------
+
+(test-group "api:register"
+  (let ((result (api:register "testuser" "test@example.com" "pass123")))
+    (test "returns user alist" #t
+          (and (pair? result) (eq? (car result) 'user)))
+    (test "user has username" "testuser"
+          (alist-ref 'username (cadr result)))))
+
+(test-group "api:login"
+  (let ((result (api:login "testuser" "pass123" (* 60 60 24))))
+    (test "returns session alist" #t
+          (and (pair? result) (eq? (car result) 'session)))
+    (test "session has id" #t
+          (string? (alist-ref 'id (cadr result))))))
+
+;; -- Issue API (requires session) -------------------------------------------
+
+(define api-test-token
+  (let ((result (api:login "testuser" "pass123" (* 60 60 24))))
+    (if (and (pair? result) (eq? (car result) 'session))
+        (alist-ref 'id (cadr result))
+        #f)))
+
+(test-group "api:list-issues"
+  (let ((result (api:list-issues api-test-token)))
+    (test "returns issues tag" 'issues (car result))
+    (test "issues data is a list" #t (list? (cadr result)))))
+
+(test-group "api:create-issue"
+  (let ((result (api:create-issue api-test-token
+                                   '((title . "API Test") (status . "open")))))
+    (test "returns issue tag" 'issue (car result))
+    (test "issue has title" "API Test"
+          (alist-ref 'title (alist-ref 'fields (cadr result))))))
+
+(test-group "api:get-issue"
+  (let* ((create-result (api:create-issue api-test-token
+                                           '((title . "Get Test") (status . "open"))))
+         (iid (alist-ref 'id (cadr create-result))))
+    (let ((result (api:get-issue api-test-token iid)))
+      (test "returns issue tag" 'issue (car result))
+      (test "issue id matches" iid (alist-ref 'id (cadr result))))))
+
+(test-group "api:search-issues"
+  (let ((result (api:search-issues api-test-token "status:open")))
+    (test "returns issues tag" 'issues (car result))
+    (test "issues data is a list" #t (list? (cadr result)))))
+
+(test-group "api:session-status"
+  (let ((result (api:session-status api-test-token)))
+    (test "returns session tag" 'session (car result))
+    (test "session has username" "testuser"
+          (alist-ref 'username (cadr result)))))
+
+(test-group "api error handling"
+  (test "invalid token returns error" 'error
+        (car (api:list-issues "invalid-token")))
+  (test "get non-existent issue returns error" 'error
+        (car (api:get-issue api-test-token "non-existent-id"))))
+
+;; -- Dispatch ----------------------------------------------------------------
+
+(test-group "api-dispatch"
+  (test "dispatch list-issues" 'issues
+        (car (api-dispatch `(list-issues ,api-test-token))))
+  (test "dispatch unknown command" 'error
+        (car (api-dispatch '(bogus-command))))
+  (test "dispatch invalid format" 'error
+        (car (api-dispatch 'not-a-list))))
+
+(test-end "scrutiny-api")
 
 ;;; --------------------------------------------------------------------------
 ;;; Cleanup

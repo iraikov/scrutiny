@@ -440,7 +440,7 @@
 (define (get-comments-for-issue issue-id)
   (ensure-db)
   (sqlite3:map-row
-   (lambda (row)
+   (lambda row
      (let* ((id (car row))
             (author (cadr row))
             (timestamp (caddr row))
@@ -457,7 +457,7 @@
 (define (get-replies-for-comment comment-id)
   (ensure-db)
   (sqlite3:map-row
-   (lambda (row)
+   (lambda row
      (let* ((id (car row))
             (author (cadr row))
             (timestamp (caddr row))

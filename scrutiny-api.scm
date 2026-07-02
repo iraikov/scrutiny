@@ -1,0 +1,813 @@
+;; scrutiny-api.scm
+;;
+;; API layer for the Scrutiny issue tracker.
+;;
+;; This module provides a functional interface to all scrutiny
+;; functionality.  Both the CLI and the future REST server route
+;; through this layer.
+;;
+;; Conventions:
+;;   - Every authenticated function takes a session token as its first
+;;     argument.
+;;   - Results are returned as s-expressions: tagged lists like
+;;     (issues (alist ...)) or (error "message").
+;;   - Exceptions from permission checks / session validation are caught
+;;     and returned as (error reason) instead of thrown.
+;;   - The four password-handling functions (register, login, reset-password,
+;;     project-activity) accept cleartext passwords; transport security is
+;;     the caller's responsibility (TLS for REST).
+
+(module scrutiny-api
+        (
+         ;; Serialization helpers
+         issue->alist
+         comment->alist
+         project->alist
+         label->alist
+         issue-relation->alist
+         attachment->alist
+         attachment-metadata->alist
+         user->alist
+         session->alist
+
+         ;; Issue API
+         api:list-issues
+         api:get-issue
+         api:create-issue
+         api:update-issue
+         api:comment-issue
+         api:delete-issue
+         api:search-issues
+
+         ;; Auth API
+         api:register
+         api:register-admin
+         api:login
+         api:logout
+         api:session-status
+         api:request-reset
+         api:reset-password
+
+         ;; Role/permission API
+         api:list-roles
+         api:list-permissions
+         api:create-role
+         api:create-permission
+         api:assign-permission
+         api:assign-role
+         api:user-roles
+         api:user-permissions
+
+         ;; Project API
+         api:list-projects
+         api:my-projects
+         api:my-issues
+         api:create-project
+         api:get-project
+         api:add-project-member
+         api:assign-issue-to-project
+         api:unassign-issue-from-project
+         api:list-project-issues
+         api:list-issue-projects
+         api:project-stats
+         api:update-project-repo
+         api:project-activity
+
+         ;; Label API
+         api:create-label
+         api:list-labels
+         api:delete-label
+         api:label-issue
+         api:unlabel-issue
+         api:issue-labels
+         api:label-issues
+
+         ;; Relation API
+         api:add-relation
+         api:remove-relation
+         api:issue-relations
+
+         ;; Attachment API
+         api:attach-file
+         api:get-attachment
+         api:download-attachment
+         api:comment-attachments
+         api:delete-attachment
+
+         ;; Dispatch
+         api-dispatch
+         )
+
+(import scheme
+        (chicken base)
+        (chicken condition)
+        (chicken time)
+        (chicken format)
+        (chicken string)
+        (chicken file)
+        (chicken pathname)
+        srfi-1
+        (prefix sqlite3 sqlite3:)
+        scrutiny-lib
+        auth-interface
+        session-interface
+        local-auth-provider
+        db-session-provider
+        project-management
+        label-management
+        issue-relations
+        advanced-search)
+
+
+;;; ============================================================
+;;; Serialization helpers
+;;; ============================================================
+
+(define (issue->alist isu)
+  `((id . ,(issue-id isu))
+    (timestamp . ,(issue-timestamp isu))
+    (fields . ,(issue-fields isu))
+    (comments . ,(map comment->alist (issue-comments isu)))))
+
+(define (comment->alist c)
+  `((id . ,(comment-id c))
+    (author . ,(comment-author c))
+    (timestamp . ,(comment-timestamp c))
+    (body . ,(comment-body c))
+    (replies . ,(map comment->alist (comment-replies c)))
+    (attachments . ,(comment-attachments c))))
+
+(define (project->alist proj)
+  `((id . ,(project-id proj))
+    (name . ,(project-name proj))
+    (description . ,(project-description proj))
+    (owner . ,(project-owner proj))
+    (members . ,(project-members proj))
+    (repository-uri . ,(project-repository-uri proj))
+    (repository-type . ,(project-repository-type proj))))
+
+(define (label->alist lbl)
+  `((id . ,(label-id lbl))
+    (name . ,(label-name lbl))
+    (color . ,(label-color lbl))
+    (project-id . ,(label-project-id lbl))))
+
+(define (issue-relation->alist rel)
+  `((id . ,(issue-relation-id rel))
+    (source-id . ,(issue-relation-source-id rel))
+    (target-id . ,(issue-relation-target-id rel))
+    (type . ,(relation-type->string (issue-relation-type rel)))
+    (created-timestamp . ,(issue-relation-created-timestamp rel))))
+
+(define (attachment->alist att)
+  `((id . ,(attachment-id att))
+    (comment-id . ,(attachment-comment-id att))
+    (filename . ,(attachment-filename att))
+    (content-type . ,(attachment-content-type att))
+    (data . ,(attachment-data att))))
+
+(define (attachment-metadata->alist lst)
+  ;; lst is a (id comment-id filename content-type) list
+  `((id . ,(list-ref lst 0))
+    (comment-id . ,(list-ref lst 1))
+    (filename . ,(list-ref lst 2))
+    (content-type . ,(list-ref lst 3))))
+
+(define (user->alist usr)
+  `((id . ,(user-id usr))
+    (username . ,(user-username usr))
+    (email . ,(user-email usr))
+    (roles . ,(user-roles usr))))
+
+(define (session->alist sess)
+  `((id . ,(session-id sess))
+    (user-id . ,(session-user-id sess))
+    (created . ,(session-created sess))
+    (expires . ,(session-expires sess))
+    (data . ,(session-data sess))))
+
+
+;;; ============================================================
+;;; Error-handling macro
+;;; ============================================================
+
+;; Wrap a body so that any exception is caught and returned as
+;; (error message).  Normal return value is returned as-is.
+(define-syntax with-api-error-handling
+  (syntax-rules ()
+    ((_ body ...)
+     (condition-case
+      (begin body ...)
+      (e (exn)
+       (let ((acc (condition-property-accessor 'exn 'message
+                                               (lambda () "unknown error"))))
+         `(error ,(acc e))))))))
+
+;; Validate a token and check a permission, returning either the user
+;; record or (error reason).
+(define (check-session token permission)
+  (condition-case
+   (let* ((sess (validate-session token)))
+     (if (not sess)
+         '(error "invalid-session")
+         (let ((usr (get-user (session-user-id sess))))
+           (if (not usr)
+               '(error "user-not-found")
+               (if (check-permission usr permission)
+                   usr
+                   '(error "permission-denied"))))))
+   (e (exn)
+    (let ((acc (condition-property-accessor 'exn 'message
+                                           (lambda () "session error"))))
+      `(error ,(acc e))))))
+
+;; Like check-session but returns the user record or throws -- for use
+;; inside with-api-error-handling where we want the error to propagate.
+(define (require-session token permission)
+  (let ((sess (validate-session token)))
+    (unless sess
+      (error "invalid-session"))
+    (let ((usr (get-user (session-user-id sess))))
+      (unless usr
+        (error "user-not-found"))
+      (unless (check-permission usr permission)
+        (error "permission-denied"))
+      usr)))
+
+
+;;; ============================================================
+;;; Issue API
+;;; ============================================================
+
+(define (api:list-issues token)
+  (with-api-error-handling
+   (require-session token "list_issues")
+   (let ((issues (list-issues)))
+     `(issues ,(map issue->alist issues)))))
+
+(define (api:get-issue token id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((isu (get-issue id)))
+     (if isu
+         `(issue ,(issue->alist isu))
+         '(error "issue-not-found")))))
+
+(define (api:create-issue token fields-alist)
+  (with-api-error-handling
+   (require-session token "create_issue")
+   (let* ((id (generate-id))
+          (ts (current-seconds))
+          (isu (make-issue id ts fields-alist '())))
+     (save-issue isu)
+     `(issue ,(issue->alist isu)))))
+
+(define (api:update-issue token id fields-alist)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((isu (get-issue id)))
+     (unless isu
+       (error "issue-not-found"))
+     (let ((updated (make-issue id
+                                (issue-timestamp isu)
+                                fields-alist
+                                (issue-comments isu))))
+       (save-issue updated)
+       `(issue ,(issue->alist updated))))))
+
+(define (api:comment-issue token id author body)
+  (with-api-error-handling
+   (require-session token "comment_issue")
+   (let ((isu (get-issue id)))
+     (unless isu
+       (error "issue-not-found"))
+     (let* ((cid (generate-id))
+            (ts (current-seconds))
+            (c (make-comment cid author ts body '() '()))
+            (updated-comments (append (issue-comments isu) (list c)))
+            (updated (make-issue id
+                                 (issue-timestamp isu)
+                                 (issue-fields isu)
+                                 updated-comments)))
+       (save-issue updated)
+       `(ok ,cid)))))
+
+(define (api:delete-issue token id)
+  (with-api-error-handling
+   (require-session token "delete_issue")
+   (let ((isu (get-issue id)))
+     (unless isu
+       (error "issue-not-found"))
+     (delete-issue id)
+     '(ok "deleted"))))
+
+(define (api:search-issues token query-string)
+  (with-api-error-handling
+   (require-session token "list_issues")
+   (let ((issues (search-issues query-string)))
+     `(issues ,(map issue->alist issues)))))
+
+
+;;; ============================================================
+;;; Auth API
+;;; ============================================================
+
+(define (api:register username email password)
+  (with-api-error-handling
+   (let ((usr (register-user username email password)))
+     `(user ,(user->alist usr)))))
+
+(define (api:register-admin token username email password)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((usr (register-user username email password)))
+     (assign-role-to-user (user-id usr) "admin")
+     `(user ,(user->alist usr)))))
+
+(define (api:login username password ttl)
+  (with-api-error-handling
+   (let ((sess (login-user username password ttl)))
+     (if sess
+         `(session ,(session->alist sess))
+         '(error "invalid-credentials")))))
+
+(define (api:logout token)
+  (with-api-error-handling
+   (let ((sess (validate-session token)))
+     (when sess
+       (invalidate-session token))
+     '(ok "logged-out"))))
+
+(define (api:session-status token)
+  (with-api-error-handling
+   (let ((sess (validate-session token)))
+     (if sess
+         (let ((usr (get-user (session-user-id sess))))
+           `(session ,(append (session->alist sess)
+                              `((username . ,(if usr (user-username usr) "unknown"))))))
+         '(error "invalid-session")))))
+
+(define (api:request-reset username-or-email)
+  (with-api-error-handling
+   (let-values (((tok usr) ((auth-provider-request-password-reset
+                             (current-auth-provider))
+                            username-or-email)))
+     (if tok
+         `(reset-token ,tok ,(user->alist usr))
+         '(error "user-not-found")))))
+
+(define (api:reset-password reset-token new-password)
+  (with-api-error-handling
+   (let ((usr ((auth-provider-reset-password-with-token
+                (current-auth-provider))
+               reset-token new-password)))
+     (if usr
+         `(user ,(user->alist usr))
+         '(error "invalid-or-expired-token")))))
+
+
+;;; ============================================================
+;;; Role/permission API
+;;; ============================================================
+
+(define (api:list-roles token)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((roles (sqlite3:map-row
+                 (lambda row (list (car row) (cadr row)))
+                 (get-db) "SELECT id, name FROM roles")))
+     `(roles ,roles))))
+
+(define (api:list-permissions token)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((perms (sqlite3:map-row
+                 (lambda row (list (car row) (cadr row)))
+                 (get-db) "SELECT id, name FROM permissions")))
+     `(permissions ,perms))))
+
+(define (api:create-role token name description)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (create-role name description)
+   `(ok ,name)))
+
+(define (api:create-permission token name description)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (create-permission name description)
+   `(ok ,name)))
+
+(define (api:assign-permission token role-name perm-name)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (if (assign-permission-to-role role-name perm-name)
+       `(ok ,(string-append perm-name " -> " role-name))
+       '(error "role-or-permission-not-found"))))
+
+(define (api:assign-role token username role-name)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((usr (get-user username)))
+     (unless usr
+       (error "user-not-found"))
+     (if (assign-role-to-user (user-id usr) role-name)
+         `(ok ,(string-append role-name " -> " username))
+         '(error "role-not-found")))))
+
+(define (api:user-roles token username)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((usr (get-user username)))
+     (unless usr
+       (error "user-not-found"))
+     (let ((roles (get-user-roles (user-id usr))))
+       `(roles ,roles)))))
+
+(define (api:user-permissions token username)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((usr (get-user username)))
+     (unless usr
+       (error "user-not-found"))
+     (let ((perms (get-user-permissions (user-id usr))))
+       `(permissions ,perms)))))
+
+
+;;; ============================================================
+;;; Project API
+;;; ============================================================
+
+(define (api:list-projects token)
+  (with-api-error-handling
+   (require-session token "list_projects")
+   (let ((projects (list-projects)))
+     `(projects ,(map project->alist projects)))))
+
+(define (api:my-projects token)
+  (with-api-error-handling
+   (let ((sess (validate-session token)))
+     (unless sess
+       (error "invalid-session"))
+     (let ((projects (get-user-projects (session-user-id sess))))
+       `(projects ,(map project->alist projects))))))
+
+(define (api:my-issues token)
+  (with-api-error-handling
+   (let ((sess (validate-session token)))
+     (unless sess
+       (error "invalid-session"))
+     (let* ((uid (session-user-id sess))
+            (projects (get-user-projects uid))
+            (project-ids (map project-id projects))
+            (all-issues (list-issues)))
+       (require-session token "list_issues")
+       (let ((my-issues
+              (filter (lambda (isu)
+                        (let ((pid (alist-ref 'project-id (issue-fields isu))))
+                          (and pid (member pid project-ids))))
+                      all-issues)))
+         `(issues ,(map issue->alist my-issues)))))))
+
+(define (api:create-project token name description
+                            #!optional (repo-uri "") (repo-type "")
+                            (repo-creds ""))
+  (with-api-error-handling
+   (require-session token "create_project")
+   (let* ((sess (validate-session token))
+          (uid (session-user-id sess))
+          (proj (create-project name description uid
+                                repo-uri repo-type repo-creds)))
+     `(project ,(project->alist proj)))))
+
+(define (api:get-project token id)
+  (with-api-error-handling
+   (require-session token "view_project")
+   (let ((proj (get-project id)))
+     (if proj
+         `(project ,(project->alist proj))
+         '(error "project-not-found")))))
+
+(define (api:add-project-member token project-id username role)
+  (with-api-error-handling
+   (require-session token "manage_projects")
+   (let ((proj (get-project project-id))
+         (usr (get-user username)))
+     (unless proj
+       (error "project-not-found"))
+     (unless usr
+       (error "user-not-found"))
+     (add-project-member project-id (user-id usr) role)
+     `(ok ,(string-append username " -> " (project-name proj))))))
+
+(define (api:assign-issue-to-project token issue-id project-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((isu (get-issue issue-id))
+         (proj (get-project project-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (unless proj
+       (error "project-not-found"))
+     (assign-issue-to-project issue-id project-id)
+     `(ok ,(string-append issue-id " -> " (project-name proj))))))
+
+(define (api:unassign-issue-from-project token issue-id project-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((isu (get-issue issue-id))
+         (proj (get-project project-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (unless proj
+       (error "project-not-found"))
+     (unassign-issue-from-project issue-id project-id)
+     `(ok ,(string-append issue-id " removed from " (project-name proj))))))
+
+(define (api:list-project-issues token project-id)
+  (with-api-error-handling
+   (require-session token "list_issues")
+   (let ((proj (get-project project-id)))
+     (unless proj
+       (error "project-not-found"))
+     (let ((issues (get-project-issues project-id)))
+       `(issues ,(map issue->alist issues))))))
+
+(define (api:list-issue-projects token issue-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((isu (get-issue issue-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (let ((projects (get-issue-projects issue-id)))
+       `(projects ,(map project->alist projects))))))
+
+(define (api:project-stats token project-id)
+  (with-api-error-handling
+   (require-session token "view_project")
+   (let ((proj (get-project project-id)))
+     (unless proj
+       (error "project-not-found"))
+     (let ((stats (get-project-stats project-id)))
+       `(stats ,stats)))))
+
+(define (api:update-project-repo token project-id
+                                   repo-uri repo-type repo-creds)
+  (with-api-error-handling
+   (require-session token "manage_projects")
+   (let ((proj (get-project project-id)))
+     (unless proj
+       (error "project-not-found"))
+     (let ((updated (make-project (project-id proj)
+                                  (project-name proj)
+                                  (project-description proj)
+                                  (project-owner proj)
+                                  (project-members proj)
+                                  repo-uri repo-type repo-creds)))
+       (update-project updated)
+       `(project ,(project->alist (get-project project-id)))))))
+
+(define (api:project-activity token project-id password max-entries)
+  (with-api-error-handling
+   (require-session token "view_project")
+   (let* ((sess (validate-session token))
+          (uid (session-user-id sess))
+          (proj (get-project project-id)))
+     (unless proj
+       (error "project-not-found"))
+     (let ((activity (get-project-activity project-id uid password max-entries)))
+       `(activity ,activity)))))
+
+
+;;; ============================================================
+;;; Label API
+;;; ============================================================
+
+(define (api:create-label token name color #!optional (pid ""))
+  (with-api-error-handling
+   (require-session token "manage_projects")
+   (let ((lbl (create-label name color pid)))
+     `(label ,(label->alist lbl)))))
+
+(define (api:list-labels token #!optional (pid #f))
+  (with-api-error-handling
+   (require-session token "list_issues")
+   (let ((labels (list-labels pid)))
+     `(labels ,(map label->alist labels)))))
+
+(define (api:delete-label token id)
+  (with-api-error-handling
+   (require-session token "manage_projects")
+   (let ((lbl (get-label id)))
+     (unless lbl
+       (error "label-not-found"))
+     (delete-label id)
+     '(ok "deleted"))))
+
+(define (api:label-issue token issue-id label-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((isu (get-issue issue-id))
+         (lbl (get-label label-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (unless lbl
+       (error "label-not-found"))
+     (add-label-to-issue issue-id label-id)
+     `(ok ,(string-append (label-name lbl) " -> " issue-id)))))
+
+(define (api:unlabel-issue token issue-id label-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((isu (get-issue issue-id))
+         (lbl (get-label label-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (unless lbl
+       (error "label-not-found"))
+     (remove-label-from-issue issue-id label-id)
+     `(ok ,(string-append (label-name lbl) " removed from " issue-id)))))
+
+(define (api:issue-labels token issue-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((isu (get-issue issue-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (let ((labels (get-issue-labels issue-id)))
+       `(labels ,(map label->alist labels))))))
+
+(define (api:label-issues token label-id)
+  (with-api-error-handling
+   (require-session token "list_issues")
+   (let ((lbl (get-label label-id)))
+     (unless lbl
+       (error "label-not-found"))
+     (let ((issue-ids (get-issues-for-label label-id)))
+       `(issues ,issue-ids)))))
+
+
+;;; ============================================================
+;;; Relation API
+;;; ============================================================
+
+(define (api:add-relation token source-id target-id type-str)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((src (get-issue source-id))
+         (tgt (get-issue target-id)))
+     (unless src
+       (error "source-issue-not-found"))
+     (unless tgt
+       (error "target-issue-not-found"))
+     (let ((rt (string->relation-type type-str)))
+       (let ((rel (add-relation source-id target-id rt)))
+         `(relation ,(issue-relation->alist rel)))))))
+
+(define (api:remove-relation token relation-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (remove-relation relation-id)
+   '(ok "removed")))
+
+(define (api:issue-relations token issue-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((isu (get-issue issue-id)))
+     (unless isu
+       (error "issue-not-found"))
+     (let ((rels (get-issue-relations issue-id)))
+       `(relations ,(map issue-relation->alist rels))))))
+
+
+;;; ============================================================
+;;; Attachment API
+;;; ============================================================
+
+(define (api:attach-file token comment-id filepath)
+  (with-api-error-handling
+   (require-session token "comment_issue")
+   (unless (file-exists? filepath)
+     (error "file-not-found"))
+   (let ((att (file->attachment filepath comment-id)))
+     (save-attachment att)
+     `(attachment ,(attachment->alist att)))))
+
+(define (api:get-attachment token attachment-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((att (get-attachment attachment-id)))
+     (if att
+         `(attachment ,(attachment->alist att))
+         '(error "attachment-not-found")))))
+
+(define (api:download-attachment token attachment-id output-path)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((att (get-attachment attachment-id)))
+     (unless att
+       (error "attachment-not-found"))
+     (let ((full-path (attachment->file att output-path)))
+       `(ok ,full-path)))))
+
+(define (api:comment-attachments token comment-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((attachments (list-attachments-for-comment comment-id)))
+     `(attachments ,(map attachment-metadata->alist attachments)))))
+
+(define (api:delete-attachment token attachment-id)
+  (with-api-error-handling
+   (require-session token "update_issue")
+   (let ((att (get-attachment attachment-id)))
+     (unless att
+       (error "attachment-not-found"))
+     (delete-attachment attachment-id)
+     '(ok "deleted"))))
+
+
+;;; ============================================================
+;;; Dispatch
+;;; ============================================================
+
+;; Dispatch on a command s-expression.
+;; The command is a list whose car is a symbol naming the API function
+;; (without the api: prefix), and whose cdr is the argument list.
+;;
+;; Example: (api-dispatch '(list-issues "session-token"))
+;;          => (issues ((id . "1") ...))
+;;
+;; Returns the result s-expression, or (error "unknown-command" . sym).
+
+(define (api-dispatch command)
+  (condition-case
+   (if (and (pair? command) (symbol? (car command)))
+       (let ((sym (car command))
+             (args (cdr command)))
+         (case sym
+           ;; Issues
+           ((list-issues)        (apply api:list-issues args))
+           ((get-issue)          (apply api:get-issue args))
+           ((create-issue)       (apply api:create-issue args))
+           ((update-issue)       (apply api:update-issue args))
+           ((comment-issue)      (apply api:comment-issue args))
+           ((delete-issue)       (apply api:delete-issue args))
+           ((search-issues)      (apply api:search-issues args))
+           ;; Auth
+           ((register)           (apply api:register args))
+           ((register-admin)     (apply api:register-admin args))
+           ((login)              (apply api:login args))
+           ((logout)             (apply api:logout args))
+           ((session-status)     (apply api:session-status args))
+           ((request-reset)      (apply api:request-reset args))
+           ((reset-password)     (apply api:reset-password args))
+           ;; Roles
+           ((list-roles)         (apply api:list-roles args))
+           ((list-permissions)   (apply api:list-permissions args))
+           ((create-role)        (apply api:create-role args))
+           ((create-permission)  (apply api:create-permission args))
+           ((assign-permission)  (apply api:assign-permission args))
+           ((assign-role)        (apply api:assign-role args))
+           ((user-roles)         (apply api:user-roles args))
+           ((user-permissions)   (apply api:user-permissions args))
+           ;; Projects
+           ((list-projects)          (apply api:list-projects args))
+           ((my-projects)            (apply api:my-projects args))
+           ((my-issues)              (apply api:my-issues args))
+           ((create-project)         (apply api:create-project args))
+           ((get-project)            (apply api:get-project args))
+           ((add-project-member)     (apply api:add-project-member args))
+           ((assign-issue-to-project)(apply api:assign-issue-to-project args))
+           ((unassign-issue-from-project)(apply api:unassign-issue-from-project args))
+           ((list-project-issues)    (apply api:list-project-issues args))
+           ((list-issue-projects)   (apply api:list-issue-projects args))
+           ((project-stats)         (apply api:project-stats args))
+           ((update-project-repo)   (apply api:update-project-repo args))
+           ((project-activity)       (apply api:project-activity args))
+           ;; Labels
+           ((create-label)       (apply api:create-label args))
+           ((list-labels)        (apply api:list-labels args))
+           ((delete-label)       (apply api:delete-label args))
+           ((label-issue)        (apply api:label-issue args))
+           ((unlabel-issue)      (apply api:unlabel-issue args))
+           ((issue-labels)       (apply api:issue-labels args))
+           ((label-issues)       (apply api:label-issues args))
+           ;; Relations
+           ((add-relation)       (apply api:add-relation args))
+           ((remove-relation)    (apply api:remove-relation args))
+           ((issue-relations)    (apply api:issue-relations args))
+           ;; Attachments
+           ((attach-file)             (apply api:attach-file args))
+           ((get-attachment)           (apply api:get-attachment args))
+           ((download-attachment)      (apply api:download-attachment args))
+           ((comment-attachments)      (apply api:comment-attachments args))
+           ((delete-attachment)        (apply api:delete-attachment args))
+            (else
+             `(error "unknown-command" ,sym))))
+       '(error "invalid-command-format"))
+   (e (exn)
+    (let ((acc (condition-property-accessor 'exn 'message
+                                           (lambda () "dispatch error"))))
+      `(error ,(acc e))))))
+
+)

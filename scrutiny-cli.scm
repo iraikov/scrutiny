@@ -36,7 +36,8 @@
          project-management
          label-management
          issue-relations
-         advanced-search)
+         advanced-search
+         scrutiny-api)
 
 (define (prompt text)
   (printf "~A: " text)
@@ -59,11 +60,6 @@
 (define *session-file* (make-parameter 
                         (string-append (or (get-environment-variable "HOME") ".")
                                       "/.scrutiny-session")))
-
-;; Initialize session management
-(define (init-session)
-  (let ((session-provider (create-db-session-provider (get-db))))
-    (set-session-provider! session-provider)))
 
 ;; Save session token to file
 (define (save-session-token token)
@@ -88,7 +84,6 @@
     (when token
       (let ((session (validate-session token)))
         (when session
-          ;; If session will expire in less than 1 hour, refresh it
           (let ((now (current-seconds))
                 (expires (session-expires session)))
             (when (< (- expires now) (* 60 60 1))
@@ -96,1056 +91,1009 @@
                 (when refreshed-session
                   (save-session-token (session-id refreshed-session)))))))))))
 
+;; Check if an API result is an error and print it; return #t if error
+(define (api-error? result)
+  (and (pair? result) (eq? (car result) 'error)))
 
-;; CLI commands
+(define (print-api-error result)
+  (if (and (pair? (cdr result)) (string? (cadr result)))
+      (printf "~A\n" (cadr result))
+      (printf "Error: ~A\n" (cdr result))))
+
+;; Extract the data portion from an ok result: (tag data) -> data
+(define (api-data result)
+  (if (and (pair? result) (> (length result) 1))
+      (cadr result)
+      '()))
+
+;; Extract alist value safely
+(define (alist-get key alist #!optional default)
+  (let ((v (alist-ref key alist)))
+    (if v v (or default ""))))
+
+
+;;; ============================================================
+;;; Formatting helpers
+;;; ============================================================
+
+(define (format-issue-row a)
+  (let* ((id (alist-get 'id a))
+         (fields (alist-get 'fields a))
+         (title (alist-get 'title fields))
+         (status (alist-get 'status fields))
+         (comments (alist-get 'comments a))
+         (comment-count (if (list? comments) (length comments) 0)))
+    (printf "~A | ~A | ~A | ~A\n"
+            (string-pad-right (if (> (string-length id) 23)
+                                  (string-append (substring id 0 19) "...")
+                                  id)
+                              23)
+            (string-pad-right (if (> (string-length title) 22)
+                                (string-append (substring title 0 19) "...")
+                                title)
+                            22)
+            (string-pad-right status 10)
+            comment-count)))
+
+(define (format-issue-table alist)
+  (printf "ID                      | Title                  | Status     | Comments\n")
+  (printf "------------------------+------------------------+------------+----------\n")
+  (for-each format-issue-row alist))
+
+(define (format-issue-detail a)
+  (let ((id (alist-get 'id a))
+        (timestamp (alist-get 'timestamp a))
+        (fields (alist-get 'fields a))
+        (comments (alist-get 'comments a)))
+    (printf "Issue ID: ~A\n" id)
+    (printf "Created: ~A\n\n" (format-timestamp timestamp))
+    (for-each
+     (lambda (field)
+       (printf "~A: ~A\n" (car field) (cdr field)))
+     fields)
+    (printf "\nComments:\n")
+    (if (or (null? comments) (not (list? comments)))
+        (printf "  No comments.\n")
+        (let loop ((cs comments) (i 1))
+          (if (null? cs)
+              (void)
+              (let ((c (car cs)))
+                (printf "  ~A. ~A (~A) - ~A\n"
+                        i
+                        (alist-get 'author c)
+                        (format-timestamp (alist-get 'timestamp c))
+                        (alist-get 'body c))
+                (loop (cdr cs) (+ i 1))))))))
+
+(define (format-project-row a)
+  (let* ((pid (alist-get 'id a))
+         (name (alist-get 'name a))
+         (owner (alist-get 'owner a))
+         (issues (or (alist-get 'issues a) 0)))
+    (printf "~A | ~A | ~A | ~A\n"
+            (string-pad-right pid 23)
+            (string-pad-right name 24)
+            (string-pad-right owner 24)
+            issues)))
+
+(define (format-project-table alist)
+  (printf "ID                      | Name                    | Owner                   | Issues\n")
+  (printf "------------------------+-------------------------+-------------------------+--------\n")
+  (for-each format-project-row alist))
+
+(define (format-project-detail a)
+  (printf "Project ID: ~A\n" (alist-get 'id a))
+  (printf "Name: ~A\n" (alist-get 'name a))
+  (printf "Description: ~A\n" (alist-get 'description a))
+  (let ((owner-id (alist-get 'owner a)))
+    (printf "Owner: ~A\n" owner-id))
+  (printf "\nMembers:\n")
+  (let ((members (alist-get 'members a)))
+    (if (or (null? members) (not (list? members)))
+        (printf "  No additional members.\n")
+        (for-each
+         (lambda (m)
+           (printf "  - ~A (~A)\n" (car m) (cadr m)))
+         members))))
+
+(define (format-label-row a)
+  (printf "~A | ~A | ~A | ~A\n"
+          (string-pad-right (alist-get 'id a) 23)
+          (string-pad-right (alist-get 'name a) 24)
+          (string-pad-right (alist-get 'color a) 10)
+          (alist-get 'project-id a)))
+
+(define (format-label-table alist)
+  (printf "ID                      | Name                    | Color      | Project\n")
+  (printf "------------------------+-------------------------+------------+-------------------------\n")
+  (for-each format-label-row alist))
+
+(define (format-relation-row a issue-id)
+  (let* ((rel-id (alist-get 'id a))
+         (source (alist-get 'source-id a))
+         (target (alist-get 'target-id a))
+         (rtype (alist-get 'type a))
+         (is-source? (string=? source issue-id)))
+    (printf "~A | ~A | ~A | ~A\n"
+            (string-pad-right rel-id 23)
+            (string-pad-right
+             (if is-source?
+                 (string-append source " (this)")
+                 source)
+             23)
+            (string-pad-right rtype 14)
+            (if is-source?
+                target
+                (string-append target " (this)")))))
+
+(define (format-relation-table alist issue-id)
+  (printf "ID                      | Source                 | Relation      | Target\n")
+  (printf "------------------------+------------------------+---------------+------------------------\n")
+  (for-each (lambda (r) (format-relation-row r issue-id)) alist))
+
+(define (format-attachment-row a)
+  (let ((id (alist-get 'id a))
+        (filename (alist-get 'filename a))
+        (content-type (alist-get 'content-type a)))
+    (printf "~A | ~A | ~A\n"
+            (string-pad-right (if (> (string-length id) 23)
+                                  (string-append (substring id 0 20) "...")
+                                  id)
+                              23)
+            (string-pad-right (if (> (string-length filename) 24)
+                                  (string-append (substring filename 0 21) "...")
+                                  filename)
+                            24)
+            (string-pad-right (if (> (string-length content-type) 21)
+                                (string-append (substring content-type 0 18) "...")
+                                content-type)
+                            21))))
+
+(define (format-attachment-table alist)
+  (printf "ID                      | Filename                | Content Type\n")
+  (printf "------------------------+-------------------------+----------------------\n")
+  (for-each format-attachment-row alist))
+
+
+;;; ============================================================
+;;; CLI commands
+;;; ============================================================
 
 (define (cmd-list)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "list_issues"
-         (let ((issues (list-issues)))
-           (if (null? issues)
-               (printf "No issues found.\n")
-               (begin
-                 (printf "ID                      | Title                  | Status     | Comments\n")
-                 (printf "------------------------+------------------------+------------+----------\n")
-                 (for-each 
-                  (lambda (issue)
-                    (let* ((id (issue-id issue))
-                           (fields (issue-fields issue))
-                           (title (or (alist-ref 'title fields) ""))
-                           (status (or (alist-ref 'status fields) ""))
-                           (comment-count (length (issue-comments issue))))
-                      (printf "~A | ~A | ~A | ~A\n"
-                              (string-pad-right (if (> (string-length id) 23)
-                                                    (string-append (substring id 0 19) "...")
-                                                    id)
-                                                23)
-                              (string-pad-right (if (> (string-length title) 22)
-                                                    (string-append (substring title 0 19) "...")
-                                                    title)
-                                                22)
-                              (string-pad-right status 10)
-                              comment-count)))
-                  issues)))))
+        (let ((result (api:list-issues token)))
+          (cond
+           ((api-error? result) (print-api-error result))
+           ((null? (api-data result))
+            (printf "No issues found.\n"))
+           (else
+            (format-issue-table (api-data result)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 
 (define (cmd-view id)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "view_issue"
-         (let ((issue (get-issue id)))
-           (if issue
-               (begin
-                 (printf "Issue ID: ~A\n" (issue-id issue))
-                 (printf "Created: ~A\n\n" (format-timestamp (issue-timestamp issue)))
-                 
-                 (for-each 
-                  (lambda (field)
-                    (printf "~A: ~A\n" (car field) (cdr field)))
-                  (issue-fields issue))
-                 
-                 (printf "\nComments:\n")
-                 (if (null? (issue-comments issue))
-                     (printf "  No comments.\n")
-                     (let loop ((comments (issue-comments issue))
-                                (i 1))
-                       (if (null? comments)
-                           (void)
-                           (let ((comment (car comments)))
-                             (printf "  ~A. ~A (~A) - ~A\n" 
-                                     i 
-                                     (comment-author comment) 
-                                     (format-timestamp (comment-timestamp comment))
-                                     (comment-body comment))
-                             (loop (cdr comments) (+ i 1)))))))
-               (printf "Issue not found: ~A\n" id))))
+        (let ((result (api:get-issue token id)))
+          (cond
+           ((api-error? result) (print-api-error result))
+           (else (format-issue-detail (api-data result)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
-        
-        
+
+
 (define (cmd-create)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "create_issue"
-         (let* ((title (prompt "Title"))
-                (description (prompt-multiline "Description"))
-                (status "Open")
-                (priority (prompt "Priority (High/Medium/Low)"))
-                
-                ;; Show available projects
-                (session (validate-session token))
-                (user-id (session-user-id session))
-                (projects (get-user-projects user-id)))
-           
-           ;; Display available projects
-           (unless (null? projects)
-             (printf "\nYour projects:\n")
-             (for-each
-              (lambda (project)
-                (printf "  - ~A: ~A\n" (project-id project) (project-name project)))
-              projects))
-           
-           (let* ((fields `((title . ,title)
+        (let* ((title (prompt "Title"))
+               (description (prompt-multiline "Description"))
+               (status "Open")
+               (priority (prompt "Priority (High/Medium/Low)"))
+               (session (validate-session token))
+               (user-id (session-user-id session))
+               (projects (get-user-projects user-id)))
+          (unless (null? projects)
+            (printf "\nYour projects:\n")
+            (for-each
+             (lambda (project)
+               (printf "  - ~A: ~A\n" (project-id project) (project-name project)))
+             projects))
+          (let* ((fields `((title . ,title)
                            (description . ,description)
                            (status . ,status)
                            (priority . ,priority)))
-                  (id (generate-id))
-                  (timestamp (current-seconds))
-                  (issue (make-issue id timestamp fields '())))
-             
-             ;; Save the issue
-             (save-issue issue)
-             
-             ;; Ask if user wants to assign to a project
-             (printf "\nAssign to a project? (y/n) ")
-             (flush-output)
-             (let ((response (read-line)))
-               (when (string-ci=? response "y")
-                 (let ((project-id (prompt "Project ID")))
-                   (let ((project (get-project project-id)))
-                     (if project
-                         (begin
-                           (assign-issue-to-project id project-id)
-                           (printf "Issue assigned to project: ~A\n" (project-name project)))
-                         (printf "Project not found. Issue created without project assignment.\n"))))))
-             
-             (printf "Issue created with ID: ~A\n" id))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
+                 (result (api:create-issue token fields)))
+            (cond
+             ((api-error? result) (print-api-error result))
+             (else
+              (let ((issue-id (alist-get 'id (api-data result))))
+                (printf "\nAssign to a project? (y/n) ")
+                (flush-output)
+                (let ((response (read-line)))
+                  (when (string-ci=? response "y")
+                    (let ((pid (prompt "Project ID")))
+                      (let ((r2 (api:assign-issue-to-project token issue-id pid)))
+                        (if (api-error? r2)
+                            (print-api-error r2)
+                            (printf "Issue assigned to project.\n"))))))
+                (printf "Issue created with ID: ~A\n" issue-id)))
+             ))
+          )
+        (printf "Not logged in. Please login first with 'login' command.\n"))
+    ))
 
 
-;; Update issue information
 (define (cmd-update id)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "update_issue"
-         (let ((issue (get-issue id)))
-           (if issue
-               (let* (
-                      ;; Obtain available projects
-                      (session (validate-session token))
-                      (user-id (session-user-id session))
-                      (projects (get-user-projects user-id))
-                      ;; Obtain current fields
-                      (current-fields (issue-fields issue))
-                      ;; Query for updated field values
-                      (title (prompt (string-append "Title [" (or (alist-ref 'title current-fields) "") "]")))
-                      (description (prompt-multiline 
-                                    (string-append "Description [" 
-                                                   (or (alist-ref 'description current-fields) "") 
-                                                   "]")))
-                      (status (prompt (string-append "Status [" 
-                                                     (or (alist-ref 'status current-fields) "") 
-                                                     "]")))
-                      (priority (prompt (string-append "Priority [" 
-                                                       (or (alist-ref 'priority current-fields) "") 
-                                                       "]")))
-                      (current-project (alist-ref 'project-id current-fields))
-                      
-                      (project-prompt (if current-project
-                                          (string-append "Project ID [" current-project "]")
-                                          "Project ID (optional, press Enter to skip)"))
-                      (project-id (begin
-                                    ;; Display available projects
-                                    (unless (null? projects)
-                                      (printf "\nYour projects:\n")
-                                      (for-each
-                                       (lambda (project)
-                                         (printf "  - ~A: ~A\n" (project-id project) (project-name project)))
-                                       projects))
-                                    (prompt project-prompt)))
-                      (fields `((title . ,(if (string=? title "") 
-                                            (alist-ref 'title current-fields)
-                                            title))
-                               (description . ,(if (string=? description "") 
-                                                 (alist-ref 'description current-fields)
-                                                 description))
-                               (status . ,(if (string=? status "") 
-                                            (alist-ref 'status current-fields)
-                                            status))
-                               (priority . ,(if (string=? priority "") 
-                                              (alist-ref 'priority current-fields)
-                                              priority))
+        (let* ((result (api:get-issue token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let* ((issue-data (api-data result))
+                     (current-fields (alist-get 'fields issue-data))
+                     (session (validate-session token))
+                     (user-id (session-user-id session))
+                     (projects (get-user-projects user-id))
+                     (title (prompt (string-append "Title [" (alist-get 'title current-fields) "]")))
+                     (description (prompt-multiline
+                                   (string-append "Description ["
+                                                  (alist-get 'description current-fields)
+                                                  "]")))
+                     (status (prompt (string-append "Status ["
+                                                    (alist-get 'status current-fields)
+                                                    "]")))
+                     (priority (prompt (string-append "Priority ["
+                                                      (alist-get 'priority current-fields)
+                                                      "]")))
+                     (current-project (alist-ref 'project-id current-fields))
+                     (project-prompt (if current-project
+                                         (string-append "Project ID [" current-project "]")
+                                         "Project ID (optional, press Enter to skip)"))
+                     (project-id (begin
+                                   (unless (null? projects)
+                                     (printf "\nYour projects:\n")
+                                     (for-each
+                                      (lambda (project)
+                                        (printf "  - ~A: ~A\n" (project-id project) (project-name project)))
+                                      projects))
+                                   (prompt project-prompt)))
+                     (fields `((title . ,(if (string=? title "")
+                                             (alist-get 'title current-fields)
+                                             title))
+                               (description . ,(if (string=? description "")
+                                                  (alist-get 'description current-fields)
+                                                  description))
+                               (status . ,(if (string=? status "")
+                                             (alist-get 'status current-fields)
+                                             status))
+                               (priority . ,(if (string=? priority "")
+                                               (alist-get 'priority current-fields)
+                                               priority))
                                ,@(if (and (string=? project-id "") (not current-project))
                                     '()
                                     `((project-id . ,(if (string=? project-id "")
-                                                       current-project
-                                                       project-id))))))
-                      (updated-issue (make-issue id 
-                                               (issue-timestamp issue)
-                                               fields
-                                               (issue-comments issue))))
-                 
-                 (save-issue updated-issue)
-                 (printf "Issue updated: ~A\n" id))
-               (printf "Issue not found: ~A\n" id))))
+                                                        current-project
+                                                        project-id))))))
+                     (r2 (api:update-issue token id fields)))
+                (if (api-error? r2)
+                    (print-api-error r2)
+                    (printf "Issue updated: ~A\n" id)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 
 (define (cmd-comment id text)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "comment_issue"
-         (let ((issue (get-issue id)))
-           (if issue
-               (let* ((author (prompt "Your name"))
-                      (body (or text (prompt-multiline "Comment")))
-                      (comment-id (generate-id))
-                      (timestamp (current-seconds))
-                      (comment (make-comment comment-id author timestamp body '() '()))
-                      (updated-comments (append (issue-comments issue) (list comment)))
-                      (updated-issue (make-issue id 
-                                                 (issue-timestamp issue)
-                                                 (issue-fields issue)
-                                                 updated-comments)))
-                 (save-issue updated-issue)
-                 (printf "Comment added to issue: ~A\n" id))
-               (printf "Issue not found: ~A\n" id))))
+        (let* ((author (prompt "Your name"))
+               (body (or text (prompt-multiline "Comment")))
+               (result (api:comment-issue token id author body)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Comment added to issue: ~A\n" id)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
+
 
 (define (cmd-delete id)
   (let ((token (load-session-token)))
     (if token
-        ;; Attempt to use session
-        (with-user-session
-         token "delete_issue"
-         (let ((issue (get-issue id)))
-           (if issue
-               (begin
-                 (printf "Are you sure you want to delete issue ~A? (y/n) " id)
-                 (flush-output)
-                 (let ((response (read-line)))
-                   (if (string-ci=? response "y")
-                       (begin
-                         (delete-issue id)
-                         (printf "Issue deleted: ~A\n" id))
-                       (printf "Deletion cancelled.\n"))))
-               (printf "Issue not found: ~A\n" id))))
+        (let ((result (api:get-issue token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (begin
+                (printf "Are you sure you want to delete issue ~A? (y/n) " id)
+                (flush-output)
+                (let ((response (read-line)))
+                  (if (string-ci=? response "y")
+                      (let ((r2 (api:delete-issue token id)))
+                        (if (api-error? r2)
+                            (print-api-error r2)
+                            (printf "Issue deleted: ~A\n" id)))
+                      (printf "Deletion cancelled.\n"))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Initialize authentication
-(define (init-auth)
-  (let ((auth-provider (create-local-auth-provider (get-db))))
-    (set-auth-provider! auth-provider)))
 
-;; User authentication
+;;; Authentication commands
+
 (define (cmd-register)
   (let ((username (prompt "Username"))
         (email (prompt "Email"))
         (password (prompt-password "Password: ")))
-    (let ((user (register-user username email password)))
-      (printf "User registered: ~A\n" (user-username user)))))
+    (let ((result (api:register username email password)))
+      (if (api-error? result)
+          (print-api-error result)
+          (printf "User registered: ~A\n"
+                  (alist-get 'username (api-data result)))))))
 
-;; Login command that stores the session
 (define (cmd-login)
   (let* ((username (prompt "Username"))
          (password (prompt-password "Password: "))
-         ;; One week default session lifetime
-         (ttl (* 60 60 24 7)) 
-         (session (login-user username password ttl)))
-    (if session
-        (begin
-          (save-session-token (session-id session))
-          (let ((user (get-user (session-user-id session))))
-            (printf "Logged in as: ~A\n" (user-username user))
-            (printf "Session valid until: ~A\n" 
-                    (seconds->string (session-expires session) "%Y-%m-%d %H:%M:%S"))))
-        (printf "Invalid username or password\n"))))
+         (ttl (* 60 60 24 7))
+         (result (api:login username password ttl)))
+    (if (api-error? result)
+        (print-api-error result)
+        (let ((sess (api-data result)))
+          (save-session-token (alist-get 'id sess))
+          (printf "Logged in as: ~A\n" (alist-get 'username sess))
+          (printf "Session valid until: ~A\n"
+                  (seconds->string (alist-get 'expires sess) "%Y-%m-%d %H:%M:%S"))))))
 
-;; Logout command
 (define (cmd-logout)
   (let ((token (load-session-token)))
     (if token
         (begin
-          (invalidate-session token)
+          (api:logout token)
           (delete-session-file)
           (printf "Logged out successfully\n"))
         (printf "No active session\n"))))
 
-;; Session status command
 (define (cmd-session-status)
   (let ((token (load-session-token)))
     (if token
-        (let ((session (validate-session token)))
-          (if session
-              (let ((user (get-user (session-user-id session))))
-                (printf "Logged in as: ~A\n" (user-username user))
-                (printf "Session created: ~A\n" 
-                        (seconds->string (session-created session) "%Y-%m-%d %H:%M:%S"))
-                (printf "Session expires: ~A\n" 
-                        (seconds->string (session-expires session) "%Y-%m-%d %H:%M:%S")))
-              (printf "Session expired or invalid\n")))
+        (let ((result (api:session-status token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((sess (api-data result)))
+                (printf "Logged in as: ~A\n" (alist-get 'username sess))
+                (printf "Session created: ~A\n"
+                        (seconds->string (alist-get 'created sess) "%Y-%m-%d %H:%M:%S"))
+                (printf "Session expires: ~A\n"
+                        (seconds->string (alist-get 'expires sess) "%Y-%m-%d %H:%M:%S")))))
         (printf "No active session\n"))))
 
-;; Create administrator
 (define (cmd-register-admin)
   (let ((token (load-session-token)))
-    (if (or 
-         ;; No users in system yet
+    (if (or
          (= 0 (sqlite3:first-result (get-db) "SELECT COUNT(*) FROM users"))
-         ;; Or current user has admin privileges
          (and token
-              (with-user-session token "manage_users"
-                #t)))
-        ;; Create admin user
+              (let ((result (api:session-status token)))
+                (not (api-error? result)))
+              (with-user-session token "manage_users" #t)))
         (let* ((username (prompt "Admin username"))
                (email (prompt "Admin email"))
                (password (prompt-password "Admin password: "))
-               (user (register-user username email password)))
-          ;; Make user an admin
-          (assign-role-to-user (user-id user) "admin")
-          (printf "Admin user created: ~A\n" (user-username user)))
+               (result (if token
+                           (api:register-admin token username email password)
+                           (api:register username email password))))
+          (if (api-error? result)
+              (print-api-error result)
+              (begin
+                (when token
+                  (let ((user-data (api-data result)))
+                    (assign-role-to-user (alist-get 'id user-data) "admin")))
+                (printf "Admin user created: ~A\n"
+                        (alist-get 'username (api-data result))))))
         (printf "Permission denied: You must be an admin to create new admins\n"))))
 
-;; Command to list all roles
+
+;;; Role/permission commands
+
 (define (cmd-list-roles)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let ((roles (sqlite3:map-row
-                       (lambda row
-                         (list (car row) (cadr row)))
-                       (get-db) "SELECT id, name FROM roles")))
-            (if (null? roles)
-                (printf "No roles defined.\n")
-                (begin
-                  (printf "ID                      | Name\n")
-                  (printf "------------------------+----------------------\n")
-                  (for-each
-                   (lambda (role)
-                     (printf "~A | ~A\n"
-                             (string-pad-right (car role) 23)
-                             (string-pad-right (cadr role) 20)))
-                   roles)))))
+        (let ((result (api:list-roles token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((roles (api-data result)))
+                (if (null? roles)
+                    (printf "No roles defined.\n")
+                    (begin
+                      (printf "ID                      | Name\n")
+                      (printf "------------------------+----------------------\n")
+                      (for-each
+                       (lambda (role)
+                         (printf "~A | ~A\n"
+                                 (string-pad-right (car role) 23)
+                                 (string-pad-right (cadr role) 20)))
+                       roles))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list all permissions
 (define (cmd-list-permissions)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let ((permissions (sqlite3:map-row
-                             (lambda row
-                               (list (car row) (cadr row)))
-                             (get-db) "SELECT id, name FROM permissions")))
-            (if (null? permissions)
-                (printf "No permissions defined.\n")
-                (begin
-                  (printf "ID                      | Name\n")
-                  (printf "------------------------+----------------------\n")
-                  (for-each
-                   (lambda (perm)
-                     (printf "~A | ~A\n"
-                             (string-pad-right (car perm) 23)
-                             (string-pad-right (cadr perm) 20)))
-                   permissions)))))
+        (let ((result (api:list-permissions token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((perms (api-data result)))
+                (if (null? perms)
+                    (printf "No permissions defined.\n")
+                    (begin
+                      (printf "ID                      | Name\n")
+                      (printf "------------------------+----------------------\n")
+                      (for-each
+                       (lambda (perm)
+                         (printf "~A | ~A\n"
+                                 (string-pad-right (car perm) 23)
+                                 (string-pad-right (cadr perm) 20)))
+                       perms))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to create a new role
 (define (cmd-create-role)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((name (prompt "Role name"))
-                 (description (prompt "Role description")))
-            (create-role name description)
-            (printf "Role created: ~A\n" name)))
+        (let* ((name (prompt "Role name"))
+               (description (prompt "Role description"))
+               (result (api:create-role token name description)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Role created: ~A\n" name)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to create a new permission
 (define (cmd-create-permission)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((name (prompt "Permission name"))
-                 (description (prompt "Permission description")))
-            (create-permission name description)
-            (printf "Permission created: ~A\n" name)))
+        (let* ((name (prompt "Permission name"))
+               (description (prompt "Permission description"))
+               (result (api:create-permission token name description)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Permission created: ~A\n" name)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to assign a permission to a role
 (define (cmd-assign-permission)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((role-name (prompt "Role name"))
-                 (permission-name (prompt "Permission name")))
-            (if (assign-permission-to-role role-name permission-name)
-                (printf "Permission ~A assigned to role ~A\n" permission-name role-name)
-                (printf "Role or permission not found\n"))))
+        (let* ((role-name (prompt "Role name"))
+               (permission-name (prompt "Permission name"))
+               (result (api:assign-permission token role-name permission-name)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Permission ~A assigned to role ~A\n" permission-name role-name)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to assign a role to a user
 (define (cmd-assign-role)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((username (prompt "Username"))
-                 (role-name (prompt "Role name"))
-                 (user (get-user username)))
-            (if user
-                (if (assign-role-to-user (user-id user) role-name)
-                    (printf "Role ~A assigned to user ~A\n" role-name username)
-                    (printf "Role not found\n"))
-                (printf "User not found\n"))))
+        (let* ((username (prompt "Username"))
+               (role-name (prompt "Role name"))
+               (result (api:assign-role token username role-name)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Role ~A assigned to user ~A\n" role-name username)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list a user's roles
 (define (cmd-list-user-roles)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((username (prompt "Username"))
-                 (user (get-user username)))
-            (if user
-                (let ((roles (get-user-roles (user-id user))))
-                  (if (null? roles)
-                      (printf "User ~A has no roles assigned.\n" username)
-                      (begin
-                        (printf "Roles for user ~A:\n" username)
-                        (for-each
-                         (lambda (role)
-                           (printf "  - ~A\n" role))
-                         roles))))
-                (printf "User not found\n"))))
+        (let* ((username (prompt "Username"))
+               (result (api:user-roles token username)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((roles (api-data result)))
+                (if (null? roles)
+                    (printf "User ~A has no roles assigned.\n" username)
+                    (begin
+                      (printf "Roles for user ~A:\n" username)
+                      (for-each
+                       (lambda (role)
+                         (printf "  - ~A\n" role))
+                       roles))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list a user's permissions
 (define (cmd-list-user-permissions)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_users"
-          (let* ((username (prompt "Username"))
-                 (user (get-user username)))
-            (if user
-                (let ((permissions (get-user-permissions (user-id user))))
-                  (if (null? permissions)
-                      (printf "User ~A has no permissions.\n" username)
-                      (begin
-                        (printf "Permissions for user ~A:\n" username)
-                        (for-each
-                         (lambda (perm)
-                           (printf "  - ~A\n" perm))
-                         permissions))))
-                (printf "User not found\n"))))
+        (let* ((username (prompt "Username"))
+               (result (api:user-permissions token username)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((perms (api-data result)))
+                (if (null? perms)
+                    (printf "User ~A has no permissions.\n" username)
+                    (begin
+                      (printf "Permissions for user ~A:\n" username)
+                      (for-each
+                       (lambda (perm)
+                         (printf "  - ~A\n" perm))
+                       perms))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to request a password reset
 (define (cmd-request-reset)
-  (let* ((auth-provider (current-auth-provider))
-         (username-or-email (prompt "Username or email"))
-         (result (call-with-values 
-                     (lambda () ((auth-provider-request-password-reset auth-provider)
-                                 username-or-email))
-                  list)))
-    (if (car result)
-        (let ((token (car result))
-              (user (cadr result)))
-          ;; For CLI, we can just display the token
-          (printf "Password reset token for ~A:\n~A\n" 
-                  (user-username user) token)
-          ;; In a real system, we would send by email as well
-          ;; (send-reset-email user token)
-          (printf "This token will expire in 24 hours.\n"))
-        (printf "User not found with that username or email.\n"))))
+  (let* ((username-or-email (prompt "Username or email"))
+         (result (api:request-reset username-or-email)))
+    (if (api-error? result)
+        (print-api-error result)
+        (let ((tok (cadr result))
+              (user-data (caddr result)))
+          (printf "Password reset token for ~A:\n~A\n"
+                  (alist-get 'username user-data) tok)
+          (printf "This token will expire in 24 hours.\n")))))
 
-;; Command to reset password using a token
 (define (cmd-reset-password)
-  (let* ((auth-provider (current-auth-provider))
-         (token (prompt "Reset token"))
+  (let* ((token (prompt "Reset token"))
          (new-password (prompt-password "New password: "))
          (confirm-password (prompt-password "Confirm password: ")))
     (if (string=? new-password confirm-password)
-        (let ((user ((auth-provider-reset-password-with-token auth-provider)
-                     token new-password)))
-          (if user
-              (printf "Password reset successfully for ~A.\n" 
-                      (user-username user))
-              (printf "Invalid or expired token.\n")))
+        (let ((result (api:reset-password token new-password)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Password reset successfully for ~A.\n"
+                      (alist-get 'username (api-data result)))))
         (printf "Passwords do not match.\n"))))
 
-;; Command to create a project
+
+;;; Project commands
+
 (define (cmd-create-project)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "create_project"
-          (let* ((name (prompt "Project name"))
-                 (description (prompt-multiline "Project description"))
-                 (session (validate-session token))
-                 (user-id (session-user-id session))
-
-                 ;; Ask for repository info
-                 (add-repo (begin
-                             (printf "Add source code repository? (y/n) ")
-                             (flush-output)
-                             (string-ci=? (read-line) "y")))
-                 
-                 (repo-uri (if add-repo (prompt "Repository URI (e.g., https://github.com/user/repo)") ""))
-                 (repo-type (if (and add-repo (not (string=? repo-uri "")))
-                               (begin
-                                 (printf "Repository type (git/svn): ")
-                                 (flush-output)
-                                 (read-line))
+        (let* ((name (prompt "Project name"))
+               (description (prompt-multiline "Project description"))
+               (add-repo (begin
+                           (printf "Add source code repository? (y/n) ")
+                           (flush-output)
+                           (string-ci=? (read-line) "y")))
+               (repo-uri (if add-repo (prompt "Repository URI (e.g., https://github.com/user/repo)") ""))
+               (repo-type (if (and add-repo (not (string=? repo-uri "")))
+                             (begin
+                               (printf "Repository type (git/svn): ")
+                               (flush-output)
+                               (read-line))
+                             ""))
+               (repo-needs-auth (if (and add-repo
+                                         (not (string=? repo-uri "")))
+                                    (begin
+                                      (printf "Does this repository require authentication? (y/n) ")
+                                      (flush-output)
+                                      (string-ci=? (read-line) "y"))
+                                    #f))
+               (repo-creds (if repo-needs-auth
+                               (prompt "Repository credentials (username:password)")
                                ""))
-                 (repo-needs-auth (if (and add-repo 
-                                          (not (string=? repo-uri ""))
-                                          (not (string=? repo-type "")))
-                                     (begin
-                                       (printf "Does this repository require authentication? (y/n) ")
-                                       (flush-output)
-                                       (string-ci=? (read-line) "y"))
-                                     #f))
-                 (repo-creds (if repo-needs-auth
-                                (prompt "Repository credentials (username:password)")
-                                ""))
-                 
-                 (project (create-project name description user-id
-                                          repo-uri repo-type repo-creds)))
-            (printf "Project created: ~A (~A)\n" 
-                    (project-name project) 
-                    (project-id project))))
+               (result (api:create-project token name description
+                                            repo-uri repo-type repo-creds)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Project created: ~A (~A)\n"
+                      (alist-get 'name (api-data result))
+                      (alist-get 'id (api-data result)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list all projects
 (define (cmd-list-projects)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_projects"
-          (let ((projects (list-projects)))
-            (if (null? projects)
-                (printf "No projects found.\n")
-                (begin
-                  (printf "ID                      | Name                    | Owner                   | Issues\n")
-                  (printf "------------------------+-------------------------+-------------------------+--------\n")
-                  (for-each 
-                   (lambda (project)
-                     (let* ((project-id (project-id project))
-                            (issues (get-project-issues project-id))
-                            (issue-count (length issues))
-                            (owner (get-user (project-owner project)))
-                            (owner-name (if owner (user-username owner) "Unknown")))
-                       (printf "~A | ~A | ~A | ~A\n"
-                               (string-pad-right (project-id project) 23)
-                               (string-pad-right (project-name project) 24)
-                               (string-pad-right owner-name 24)
-                               issue-count)))
-                   projects)))))
+        (let ((result (api:list-projects token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((projects (api-data result)))
+                (if (null? projects)
+                    (printf "No projects found.\n")
+                    (begin
+                      (printf "ID                      | Name                    | Owner                   | Issues\n")
+                      (printf "------------------------+-------------------------+-------------------------+--------\n")
+                      (for-each
+                       (lambda (p)
+                         (let* ((pid (alist-get 'id p))
+                                (owner-id (alist-get 'owner p))
+                                (owner (get-user owner-id))
+                                (owner-name (if owner (user-username owner) "Unknown"))
+                                (issues (get-project-issues pid))
+                                (issue-count (length issues)))
+                           (printf "~A | ~A | ~A | ~A\n"
+                                   (string-pad-right pid 23)
+                                   (string-pad-right (alist-get 'name p) 24)
+                                   (string-pad-right owner-name 24)
+                                   issue-count)))
+                       projects))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to view a project
 (define (cmd-view-project id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_project"
-          (let ((project (get-project id)))
-            (if project
-                (begin
-                  (printf "Project ID: ~A\n" (project-id project))
-                  (printf "Name: ~A\n" (project-name project))
-                  (printf "Description: ~A\n" (project-description project))
-                  
-                  (let ((owner (get-user (project-owner project))))
-                    (printf "Owner: ~A\n" 
-                            (if owner (user-username owner) "Unknown")))
-                  
-                  (printf "\nMembers:\n")
-                  (let ((members (project-members project)))
-                    (if (null? members)
-                        (printf "  No additional members.\n")
-                        (for-each
-                         (lambda (member)
-                           (let ((user (get-user (car member))))
-                             (printf "  - ~A (~A)\n" 
-                                     (if user (user-username user) "Unknown")
-                                     (cadr member))))
-                         members)))
-                  
-                  (printf "\nIssues:\n")
-                  (let ((issues (get-project-issues (project-id project))))
-                    (if (null? issues)
-                        (printf "  No issues assigned to this project.\n")
-                        (for-each
-                         (lambda (issue)
-                           (printf "  - ~A: ~A\n" 
-                                   (issue-id issue)
-                                   (or (alist-ref 'title (issue-fields issue)) "")))
-                         issues))))
-                (printf "Project not found: ~A\n" id))))
+        (let ((result (api:get-project token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((p (api-data result)))
+                (format-project-detail p)
+                (let ((owner (get-user (alist-get 'owner p))))
+                  (printf "Owner: ~A\n"
+                          (if owner (user-username owner) "Unknown")))
+                (printf "\nIssues:\n")
+                (let ((issues (get-project-issues (alist-get 'id p))))
+                  (if (null? issues)
+                      (printf "  No issues assigned to this project.\n")
+                      (for-each
+                       (lambda (issue)
+                         (printf "  - ~A: ~A\n"
+                                 (issue-id issue)
+                                 (or (alist-ref 'title (issue-fields issue)) "")))
+                       issues))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to add a member to a project
 (define (cmd-add-project-member)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_projects"
-          (let* ((project-id (prompt "Project ID"))
-                 (username (prompt "Username"))
-                 (role (prompt "Role (member/manager)"))
-                 (project (get-project project-id))
-                 (user (get-user username)))
-            (if (and project user)
-                (begin
-                  (add-project-member project-id (user-id user) role)
-                  (printf "Added ~A to project ~A with role ~A\n" 
-                          username (project-name project) role))
-                (printf "Project or user not found\n"))))
+        (let* ((project-id (prompt "Project ID"))
+               (username (prompt "Username"))
+               (role (prompt "Role (member/manager)"))
+               (result (api:add-project-member token project-id username role)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Added ~A to project ~A with role ~A\n"
+                       username project-id role)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to assign an issue to a project
 (define (cmd-assign-issue)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((issue-id (prompt "Issue ID"))
-                 (project-id (prompt "Project ID"))
-                 (issue (get-issue issue-id))
-                 (project (get-project project-id)))
-            (if (and issue project)
-                (begin
-                  (assign-issue-to-project issue-id project-id)
-                  (printf "Issue ~A assigned to project ~A\n" 
-                          issue-id (project-name project)))
-                (printf "Issue or project not found\n"))))
+        (let* ((issue-id (prompt "Issue ID"))
+               (project-id (prompt "Project ID"))
+               (result (api:assign-issue-to-project token issue-id project-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Issue ~A assigned to project ~A\n" issue-id project-id)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to remove an issue from a project
 (define (cmd-unassign-issue)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((issue-id (prompt "Issue ID"))
-                 (project-id (prompt "Project ID"))
-                 (issue (get-issue issue-id))
-                 (project (get-project project-id)))
-            (if (and issue project)
-                (begin
-                  (unassign-issue-from-project issue-id project-id)
-                  (printf "Issue ~A removed from project ~A\n" 
-                          issue-id (project-name project)))
-                (printf "Issue or project not found\n"))))
+        (let* ((issue-id (prompt "Issue ID"))
+               (project-id (prompt "Project ID"))
+               (result (api:unassign-issue-from-project token issue-id project-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Issue ~A removed from project ~A\n" issue-id project-id)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list issues in a project
 (define (cmd-list-project-issues)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
-          (let* ((project-id (prompt "Project ID"))
-                 (project (get-project project-id)))
-            (if project
-                (let ((issues (get-project-issues project-id)))
-                  (if (null? issues)
-                      (printf "No issues found in project ~A.\n" (project-name project))
-                      (begin
-                        (printf "Project: ~A\n\n" (project-name project))
-                        (printf "ID                      | Title                   | Status     | Comments\n")
-                        (printf "------------------------+-------------------------+------------+----------\n")
-                        (for-each 
-                         (lambda (issue)
-                           (let* ((id (issue-id issue))
-                                  (fields (issue-fields issue))
-                                  (title (or (alist-ref 'title fields) ""))
-                                  (status (or (alist-ref 'status fields) ""))
-                                  (comment-count (length (issue-comments issue))))
-                             (printf "~A | ~A | ~A | ~A\n"
-                                     (string-pad-right (if (> (string-length id) 23)
-                                                         (string-append (substring id 0 20) "...")
-                                                         id)
-                                                     23)
-                                     (string-pad-right (if (> (string-length title) 24)
-                                                         (string-append (substring title 0 21) "...")
-                                                         title)
-                                                     24)
-                                     (string-pad-right status 10)
-                                     comment-count)))
-                         issues))))
-                (printf "Project not found: ~A\n" project-id))))
+        (let* ((project-id (prompt "Project ID"))
+               (result (api:list-project-issues token project-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((issues (api-data result)))
+                (if (null? issues)
+                    (printf "No issues found in project ~A.\n" project-id)
+                    (begin
+                      (printf "Project ID: ~A\n\n" project-id)
+                      (format-issue-table issues))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to show project statistics
-(define (cmd-project-stats)
-  (let ((token (load-session-token)))
-    (if token
-        (with-user-session token "view_project"
-          (let* ((project-id (prompt "Project ID"))
-                 (project (get-project project-id)))
-            (if project
-                (let ((stats (get-project-stats project-id)))
-                  (printf "Statistics for project: ~A\n\n" (project-name project))
-                  (printf "Total issues: ~A\n" (alist-ref 'total stats))
-                  (printf "Total comments: ~A\n\n" (alist-ref 'comments stats))
-                  
-                  (printf "Issues by status:\n")
-                  (for-each
-                   (lambda (status-count)
-                     (printf "  ~A: ~A\n" (car status-count) (cdr status-count)))
-                   (alist-ref 'status-counts stats))
-                  
-                  (printf "\nIssues by priority:\n")
-                  (for-each
-                   (lambda (priority-count)
-                     (printf "  ~A: ~A\n" (car priority-count) (cdr priority-count)))
-                   (alist-ref 'priority-counts stats)))
-                (printf "Project not found: ~A\n" project-id))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
-
-;; Command to update project repository info
-(define (cmd-update-project-repository)
-  (let ((token (load-session-token)))
-    (if token
-        (with-user-session token "manage_projects"
-          (let* ((pid (prompt "Project ID"))
-                 (project (get-project pid)))
-            (if project
-                (let* ((current-uri (project-repository-uri project))
-                       (current-type (project-repository-type project))
-                       (current-has-creds (not (string=? (project-repository-credentials project) "")))
-                       
-                       (prompt-with-default 
-                        (lambda (text default)
-                          (printf "~A [~A]: " text default)
-                          (flush-output)
-                          (let ((input (read-line)))
-                            (if (string=? input "") default input))))
-                       
-                       (repo-uri (prompt-with-default "Repository URI" 
-                                                     (if current-uri current-uri "")))
-                       (repo-type (prompt-with-default "Repository type (git/svn)" 
-                                                      (if current-type current-type "")))
-                       (update-creds (begin
-                                       (printf "Update credentials? (y/n) ")
-                                       (flush-output)
-                                       (string-ci=? (read-line) "y")))
-                       (repo-creds (if update-creds
-                                      (prompt "Repository credentials (username:password)")
-                                      (project-repository-credentials project)))
-                       
-                       (updated-project (make-project 
-                                         (project-id project)
-                                         (project-name project)
-                                         (project-description project)
-                                         (project-owner project)
-                                         (project-members project)
-                                         repo-uri
-                                         repo-type
-                                         repo-creds)))
-                  
-                  (update-project updated-project)
-                  (printf "Project repository information updated.\n"))
-                (printf "Project not found: ~A\n" pid))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
-
-;; Command to show project repository activity
-(define (cmd-project-activity)
-  (let ((token (load-session-token)))
-    (if token
-        (with-user-session token "view_project"
-          (let* ((project-id  (prompt "Project ID"))
-                 (project     (get-project project-id))
-                 (max-entries (begin
-                                (printf "Maximum number of entries [10]: ")
-                                (flush-output)
-                                (let ((input (read-line)))
-                                  (if (string=? input "")
-                                      10
-                                      (string->number input)))))
-                 (session     (validate-session token))
-                 (user-id     (session-user-id session)))
-            (if project
-                (let ((repo-uri (project-repository-uri project)))
-                  (if (or (not repo-uri) (string=? repo-uri ""))
-                      (printf "Project does not have a repository configured.\n")
-                      (let* ((password (prompt-password "Password for repository access: "))
-                             (activity (get-project-activity project-id user-id password max-entries)))
-                        (if (null? activity)
-                            (printf "No activity found or unable to access repository.\n")
-                            (begin
-                              (printf "Recent activity for ~A:\n\n" (project-name project))
-                              (printf "Commit      | Author            | Date              | Message\n")
-                              (printf "------------+-------------------+-------------------+------------------\n")
-                              (for-each
-                               (lambda (entry)
-                                 (let ((commit  (or (alist-ref 'commit entry) ""))
-                                       (author  (or (alist-ref 'author entry) ""))
-                                       (date    (or (alist-ref 'date entry) ""))
-                                       (message (or (alist-ref 'message entry) "")))
-                                   (printf "~A | ~A | ~A | ~A\n"
-                                           (string-pad-right (if (> (string-length commit) 10)
-                                                                 (substring commit 0 10)
-                                                                 commit)
-                                                             10)
-                                           (string-pad-right (if (> (string-length author) 17)
-                                                                 (string-append (substring author 0 14) "...")
-                                                                 author)
-                                                             17)
-                                           (string-pad-right (if (> (string-length date) 17)
-                                                                 (substring date 0 17)
-                                                                 date)
-                                                             17)
-                                           (if (> (string-length message) 40)
-                                               (string-append (substring message 0 37) "...")
-                                               message))))
-                               activity))))))
-                (printf "Project not found: ~A\n" project-id))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
-  
-;; Command to list projects an issue belongs to
 (define (cmd-list-issue-projects)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let* ((issue-id (prompt "Issue ID"))
-                 (issue (get-issue issue-id)))
-            (if issue
-                (let ((projects (get-issue-projects issue-id)))
-                  (if (null? projects)
-                      (printf "Issue ~A does not belong to any projects.\n" issue-id)
-                      (begin
-                        (printf "Projects for issue: ~A\n\n" issue-id)
-                        (printf "ID                      | Name                    | Owner\n")
-                        (printf "------------------------+-------------------------+-------------------------\n")
-                        (for-each 
-                         (lambda (project)
-                           (let* ((owner (get-user (project-owner project)))
-                                  (owner-name (if owner (user-username owner) "Unknown")))
-                             (printf "~A | ~A | ~A\n"
-                                     (string-pad-right (project-id project) 23)
-                                     (string-pad-right (project-name project) 24)
-                                     (string-pad-right owner-name 24))))
-                         projects))))
-                (printf "Issue not found: ~A\n" issue-id))))
+        (let* ((issue-id (prompt "Issue ID"))
+               (result (api:list-issue-projects token issue-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((projects (api-data result)))
+                (if (null? projects)
+                    (printf "Issue ~A does not belong to any projects.\n" issue-id)
+                    (begin
+                      (printf "Projects for issue: ~A\n\n" issue-id)
+                      (printf "ID                      | Name                    | Owner\n")
+                      (printf "------------------------+-------------------------+-------------------------\n")
+                      (for-each
+                       (lambda (p)
+                         (let ((owner (get-user (alist-get 'owner p))))
+                           (printf "~A | ~A | ~A\n"
+                                   (string-pad-right (alist-get 'id p) 23)
+                                   (string-pad-right (alist-get 'name p) 24)
+                                   (string-pad-right (if owner (user-username owner) "Unknown") 24))))
+                       projects))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list user's projects
+(define (cmd-project-stats)
+  (let ((token (load-session-token)))
+    (if token
+        (let* ((project-id (prompt "Project ID"))
+               (result (api:project-stats token project-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let* ((stats (api-data result))
+                     (project (get-project project-id))
+                     (pname (if project (project-name project) project-id)))
+                (printf "Statistics for project: ~A\n\n" pname)
+                (printf "Total issues: ~A\n" (alist-ref 'total stats))
+                (printf "Total comments: ~A\n\n" (alist-ref 'comments stats))
+                (printf "Issues by status:\n")
+                (for-each
+                 (lambda (sc)
+                   (printf "  ~A: ~A\n" (car sc) (cdr sc)))
+                 (alist-ref 'status-counts stats))
+                (printf "\nIssues by priority:\n")
+                (for-each
+                 (lambda (pc)
+                   (printf "  ~A: ~A\n" (car pc) (cdr pc)))
+                 (alist-ref 'priority-counts stats)))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-update-project-repository)
+  (let ((token (load-session-token)))
+    (if token
+        (let* ((pid (prompt "Project ID"))
+               (project (get-project pid)))
+          (if (not project)
+              (printf "Project not found: ~A\n" pid)
+              (let* ((current-uri (project-repository-uri project))
+                     (current-type (project-repository-type project))
+                     (prompt-with-default
+                      (lambda (text default)
+                        (printf "~A [~A]: " text default)
+                        (flush-output)
+                        (let ((input (read-line)))
+                          (if (string=? input "") default input))))
+                     (repo-uri (prompt-with-default "Repository URI"
+                                                   (if current-uri current-uri "")))
+                     (repo-type (prompt-with-default "Repository type (git/svn)"
+                                                    (if current-type current-type "")))
+                     (update-creds (begin
+                                    (printf "Update credentials? (y/n) ")
+                                    (flush-output)
+                                    (string-ci=? (read-line) "y")))
+                     (repo-creds (if update-creds
+                                    (prompt "Repository credentials (username:password)")
+                                    (project-repository-credentials project)))
+                     (result (api:update-project-repo token pid repo-uri repo-type repo-creds)))
+                (if (api-error? result)
+                    (print-api-error result)
+                    (printf "Project repository information updated.\n")))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (cmd-project-activity)
+  (let ((token (load-session-token)))
+    (if token
+        (let* ((project-id (prompt "Project ID"))
+               (max-entries (begin
+                               (printf "Maximum number of entries [10]: ")
+                               (flush-output)
+                               (let ((input (read-line)))
+                                 (if (string=? input "")
+                                     10
+                                     (string->number input)))))
+               (password (prompt-password "Password for repository access: "))
+               (result (api:project-activity token project-id password max-entries)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((activity (api-data result)))
+                (if (null? activity)
+                    (printf "No activity found or unable to access repository.\n")
+                    (begin
+                      (printf "Recent activity:\n\n")
+                      (printf "Commit      | Author            | Date              | Message\n")
+                      (printf "------------+-------------------+-------------------+------------------\n")
+                      (for-each
+                       (lambda (entry)
+                         (let ((commit (or (alist-ref 'commit entry) ""))
+                               (author (or (alist-ref 'author entry) ""))
+                               (date (or (alist-ref 'date entry) ""))
+                               (message (or (alist-ref 'message entry) "")))
+                           (printf "~A | ~A | ~A | ~A\n"
+                                   (string-pad-right (if (> (string-length commit) 10)
+                                                         (substring commit 0 10)
+                                                         commit)
+                                                    10)
+                                   (string-pad-right (if (> (string-length author) 17)
+                                                         (string-append (substring author 0 14) "...")
+                                                         author)
+                                                    17)
+                                   (string-pad-right (if (> (string-length date) 17)
+                                                         (substring date 0 17)
+                                                         date)
+                                                    17)
+                                   (if (> (string-length message) 40)
+                                       (string-append (substring message 0 37) "...")
+                                       message))))
+                       activity))))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
+
 (define (cmd-my-projects)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_projects"
-          (let* ((session (validate-session token))
-                 (user-id (session-user-id session))
-                 (projects (get-user-projects user-id)))
-            (if (null? projects)
-                (printf "You are not a member of any projects.\n")
-                (begin
-                  (printf "Your projects:\n\n")
-                  (printf "ID                      | Name                    | Role              | Issues\n")
-                  (printf "------------------------+-------------------------+-------------------+--------\n")
-                  (for-each 
-                   (lambda (project)
-                     (let* ((project-id (project-id project))
-                            (issues (get-project-issues project-id))
-                            (issue-count (length issues))
-                            (role (if (string=? (project-owner project) user-id)
-                                     "Owner"
-                                     (let ((member (find (lambda (m) (string=? (car m) user-id))
-                                                       (project-members project))))
-                                       (if member (cadr member) "Member")))))
-                       (printf "~A | ~A | ~A | ~A\n"
-                               (string-pad-right (project-id project) 23)
-                               (string-pad-right (project-name project) 24)
-                               (string-pad-right role 18)
-                               issue-count)))
-                   projects)))))
+        (let* ((result (api:my-projects token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let* ((projects (api-data result))
+                     (session (validate-session token))
+                     (user-id (session-user-id session)))
+                (if (null? projects)
+                    (printf "You are not a member of any projects.\n")
+                    (begin
+                      (printf "Your projects:\n\n")
+                      (printf "ID                      | Name                    | Role              | Issues\n")
+                      (printf "------------------------+-------------------------+-------------------+--------\n")
+                      (for-each
+                       (lambda (p)
+                         (let* ((pid (alist-get 'id p))
+                                (issues (get-project-issues pid))
+                                (issue-count (length issues))
+                                (role (if (string=? (alist-get 'owner p) user-id)
+                                         "Owner"
+                                         (let ((member (find (lambda (m) (string=? (car m) user-id))
+                                                              (alist-get 'members p))))
+                                           (if member (cadr member) "Member")))))
+                           (printf "~A | ~A | ~A | ~A\n"
+                                   (string-pad-right pid 23)
+                                   (string-pad-right (alist-get 'name p) 24)
+                                   (string-pad-right role 18)
+                                   issue-count)))
+                       projects))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Add command to list user issues across projects
 (define (cmd-my-issues)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
-          (let* ((session (validate-session token))
-                 (user-id (session-user-id session))
-                 (user (get-user user-id))
-                 (user-projects (get-user-projects user-id))
-                 (project-ids (map project-id user-projects))
-                 (all-issues (list-issues))
-                 (my-issues (filter 
-                            (lambda (issue)
-                              (let ((project-field (assoc 'project-id (issue-fields issue))))
-                                (and project-field
-                                     (member (cdr project-field) project-ids))))
-                            all-issues)))
-            (if (null? my-issues)
-                (printf "No issues found in your projects.\n")
-                (begin
-                  (printf "Issues in your projects:\n\n")
-                  (printf "ID                 | Project            | Title              | Status\n")
-                  (printf "-------------------+--------------------+--------------------+------------\n")
-                  (for-each 
-                   (lambda (issue)
-                     (let* ((id (issue-id issue))
-                            (fields (issue-fields issue))
-                            (title (or (alist-ref 'title fields) ""))
-                            (status (or (alist-ref 'status fields) ""))
-                            (project-id (alist-ref 'project-id fields))
-                            (project (get-project project-id))
-                            (project-name (if project (project-name project) "Unknown")))
-                       (printf "~A | ~A | ~A | ~A\n"
-                               (string-pad-right (if (> (string-length id) 18)
-                                                   (string-append (substring id 0 15) "...")
-                                                   id)
-                                               18)
-                               (string-pad-right (if (> (string-length project-name) 18)
-                                                   (string-append (substring project-name 0 15) "...")
-                                                   project-name)
-                                               18)
-                               (string-pad-right (if (> (string-length title) 18)
-                                                   (string-append (substring title 0 15) "...")
-                                                   title)
-                                               18)
-                               (string-pad-right status 10))))
-                   my-issues)))))
+        (let ((result (api:my-issues token)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((issues (api-data result)))
+                (if (null? issues)
+                    (printf "No issues found in your projects.\n")
+                    (begin
+                      (printf "Issues in your projects:\n\n")
+                      (printf "ID                 | Project            | Title              | Status\n")
+                      (printf "-------------------+--------------------+--------------------+------------\n")
+                      (for-each
+                       (lambda (a)
+                         (let* ((id (alist-get 'id a))
+                                (fields (alist-get 'fields a))
+                                (title (alist-get 'title fields))
+                                (status (alist-get 'status fields))
+                                (pid (alist-ref 'project-id fields))
+                                (project (if pid (get-project pid) #f))
+                                (project-name (if project (project-name project) "Unknown")))
+                           (printf "~A | ~A | ~A | ~A\n"
+                                   (string-pad-right (if (> (string-length id) 18)
+                                                       (string-append (substring id 0 15) "...")
+                                                       id)
+                                                   18)
+                                   (string-pad-right (if (> (string-length project-name) 18)
+                                                       (string-append (substring project-name 0 15) "...")
+                                                       project-name)
+                                                   18)
+                                   (string-pad-right (if (> (string-length title) 18)
+                                                       (string-append (substring title 0 15) "...")
+                                                       title)
+                                                   18)
+                                   (string-pad-right status 10))))
+                       issues))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;;; Label management commands
+
+;;; Label commands
 
 (define (cmd-create-label)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_projects"
-          (let* ((name  (prompt "Label name"))
-                 (color (prompt "Color (e.g. #ff0000)"))
-                 (pid   (prompt "Project ID (leave blank for global)")))
-            (let ((lbl (create-label name color pid)))
+        (let* ((name (prompt "Label name"))
+               (color (prompt "Color (e.g. #ff0000)"))
+               (pid (prompt "Project ID (leave blank for global)"))
+               (result (api:create-label token name color pid)))
+          (if (api-error? result)
+              (print-api-error result)
               (printf "Label created: ~A (~A)\n"
-                      (label-name lbl) (label-id lbl)))))
+                      (alist-get 'name (api-data result))
+                      (alist-get 'id (api-data result)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-list-labels)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
-          (let* ((filter-input (prompt "Filter by project ID (leave blank for all)"))
-                 (pid          (if (string=? filter-input "") #f filter-input))
-                 (labels       (list-labels pid)))
-            (if (null? labels)
-                (printf "No labels found.\n")
-                (begin
-                  (printf "ID                      | Name                    | Color      | Project\n")
-                  (printf "------------------------+-------------------------+------------+-------------------------\n")
-                  (for-each
-                   (lambda (lbl)
-                     (printf "~A | ~A | ~A | ~A\n"
-                             (string-pad-right (label-id lbl) 23)
-                             (string-pad-right (label-name lbl) 24)
-                             (string-pad-right (label-color lbl) 10)
-                             (label-project-id lbl)))
-                   labels)))))
+        (let* ((filter-input (prompt "Filter by project ID (leave blank for all)"))
+               (pid (if (string=? filter-input "") #f filter-input))
+               (result (api:list-labels token pid)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((labels (api-data result)))
+                (if (null? labels)
+                    (printf "No labels found.\n")
+                    (format-label-table labels)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-delete-label id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "manage_projects"
-          (let ((lbl (get-label id)))
-            (if lbl
-                (begin
-                  (printf "Are you sure you want to delete label '~A'? (y/n) "
-                          (label-name lbl))
-                  (flush-output)
-                  (let ((response (read-line)))
-                    (if (string-ci=? response "y")
-                        (begin
-                          (delete-label id)
-                          (printf "Label deleted: ~A\n" id))
-                        (printf "Deletion cancelled.\n"))))
-                (printf "Label not found: ~A\n" id))))
+        (let ((lbl (get-label id)))
+          (if (not lbl)
+              (printf "Label not found: ~A\n" id)
+              (begin
+                (printf "Are you sure you want to delete label '~A'? (y/n) "
+                        (label-name lbl))
+                (flush-output)
+                (let ((response (read-line)))
+                  (if (string-ci=? response "y")
+                      (let ((result (api:delete-label token id)))
+                        (if (api-error? result)
+                            (print-api-error result)
+                            (printf "Label deleted: ~A\n" id)))
+                      (printf "Deletion cancelled.\n"))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-label-issue)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((iid (prompt "Issue ID"))
-                 (lid (prompt "Label ID"))
-                 (issue (get-issue iid))
-                 (lbl   (get-label lid)))
-            (if (and issue lbl)
-                (begin
-                  (add-label-to-issue iid lid)
-                  (printf "Label '~A' added to issue ~A\n" (label-name lbl) iid))
-                (printf "Issue or label not found\n"))))
+        (let* ((iid (prompt "Issue ID"))
+               (lid (prompt "Label ID"))
+               (result (api:label-issue token iid lid)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Label added to issue ~A\n" iid)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-unlabel-issue)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((iid (prompt "Issue ID"))
-                 (lid (prompt "Label ID"))
-                 (issue (get-issue iid))
-                 (lbl   (get-label lid)))
-            (if (and issue lbl)
-                (begin
-                  (remove-label-from-issue iid lid)
-                  (printf "Label '~A' removed from issue ~A\n" (label-name lbl) iid))
-                (printf "Issue or label not found\n"))))
+        (let* ((iid (prompt "Issue ID"))
+               (lid (prompt "Label ID"))
+               (result (api:unlabel-issue token iid lid)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Label removed from issue ~A\n" iid)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-issue-labels id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let ((issue (get-issue id)))
-            (if issue
-                (let ((labels (get-issue-labels id)))
-                  (if (null? labels)
-                      (printf "Issue ~A has no labels.\n" id)
-                      (begin
-                        (printf "Labels for issue ~A:\n" id)
-                        (for-each
-                         (lambda (lbl)
-                           (printf "  ~A  ~A  ~A\n"
-                                   (label-id lbl)
-                                   (label-name lbl)
-                                   (label-color lbl)))
-                         labels))))
-                (printf "Issue not found: ~A\n" id))))
+        (let ((result (api:issue-labels token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((labels (api-data result)))
+                (if (null? labels)
+                    (printf "Issue ~A has no labels.\n" id)
+                    (begin
+                      (printf "Labels for issue ~A:\n" id)
+                      (for-each
+                       (lambda (a)
+                         (printf "  ~A  ~A  ~A\n"
+                                 (alist-get 'id a)
+                                 (alist-get 'name a)
+                                 (alist-get 'color a)))
+                       labels))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-label-issues id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
-          (let ((lbl (get-label id)))
-            (if lbl
-                (let ((iids (get-issues-for-label id)))
-                  (if (null? iids)
-                      (printf "No issues with label '~A'.\n" (label-name lbl))
-                      (begin
-                        (printf "Issues with label '~A':\n\n" (label-name lbl))
-                        (printf "ID                      | Title                   | Status\n")
-                        (printf "------------------------+-------------------------+------------\n")
-                        (for-each
-                         (lambda (iid)
-                           (let ((issue (get-issue iid)))
-                             (when issue
-                               (let* ((fields (issue-fields issue))
-                                      (title  (or (alist-ref 'title fields) ""))
-                                      (status (or (alist-ref 'status fields) "")))
-                                 (printf "~A | ~A | ~A\n"
-                                         (string-pad-right iid 23)
-                                         (string-pad-right
-                                          (if (> (string-length title) 24)
-                                              (string-append (substring title 0 21) "...")
-                                              title)
-                                          24)
-                                         (string-pad-right status 10))))))
-                         iids))))
-                (printf "Label not found: ~A\n" id))))
+        (let ((result (api:label-issues token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((issue-ids (api-data result)))
+                (if (null? issue-ids)
+                    (printf "No issues with this label.\n")
+                    (begin
+                      (printf "Issues with this label:\n\n")
+                      (printf "ID                      | Title                   | Status\n")
+                      (printf "------------------------+-------------------------+------------\n")
+                      (for-each
+                       (lambda (iid)
+                         (let ((issue (get-issue iid)))
+                           (when issue
+                             (let* ((fields (issue-fields issue))
+                                    (title (or (alist-ref 'title fields) ""))
+                                    (status (or (alist-ref 'status fields) "")))
+                               (printf "~A | ~A | ~A\n"
+                                       (string-pad-right iid 23)
+                                       (string-pad-right
+                                        (if (> (string-length title) 24)
+                                            (string-append (substring title 0 21) "...")
+                                            title)
+                                        24)
+                                       (string-pad-right status 10))))))
+                       issue-ids))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;;; Issue relation commands
+
+;;; Relation commands
 
 (define valid-relation-types
   '("blocks" "blocked-by" "depends-on" "depended-by" 
@@ -1154,122 +1102,75 @@
 (define (cmd-add-relation)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((source-id (prompt "Source issue ID"))
-                 (target-id (prompt "Target issue ID"))
-                 (source-issue (get-issue source-id))
-                 (target-issue (get-issue target-id)))
-            (if (and source-issue target-issue)
-                (begin
-                  (printf "\nValid relation types:\n")
-                  (for-each
-                   (lambda (t) (printf "  - ~A\n" t))
-                   valid-relation-types)
-                  (let ((type-str (prompt "\nRelation type")))
-                    (if (member type-str valid-relation-types)
-                        (let ((rt (string->relation-type type-str)))
-                          (add-relation source-id target-id rt)
-                          (printf "Relation added: ~A ~A ~A\n" 
-                                  source-id type-str target-id))
-                        (printf "Invalid relation type: ~A\n" type-str))))
-                (printf "Issue not found.\n"))))
+        (let* ((source-id (prompt "Source issue ID"))
+               (target-id (prompt "Target issue ID")))
+          (printf "\nValid relation types:\n")
+          (for-each
+           (lambda (t) (printf "  - ~A\n" t))
+           valid-relation-types)
+          (let ((type-str (prompt "\nRelation type")))
+            (if (member type-str valid-relation-types)
+                (let ((result (api:add-relation token source-id target-id type-str)))
+                  (if (api-error? result)
+                      (print-api-error result)
+                      (printf "Relation added: ~A ~A ~A\n"
+                              source-id type-str target-id)))
+                (printf "Invalid relation type: ~A\n" type-str))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-remove-relation)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let* ((relation-id (prompt "Relation ID")))
-            (printf "Are you sure you want to delete relation ~A? (y/n) " relation-id)
-            (flush-output)
-            (let ((response (read-line)))
-              (if (string-ci=? response "y")
-                  (begin
-                    (remove-relation relation-id)
-                    (printf "Relation removed: ~A\n" relation-id))
-                  (printf "Deletion cancelled.\n")))))
+        (let* ((relation-id (prompt "Relation ID")))
+          (printf "Are you sure you want to delete relation ~A? (y/n) " relation-id)
+          (flush-output)
+          (let ((response (read-line)))
+            (if (string-ci=? response "y")
+                (let ((result (api:remove-relation token relation-id)))
+                  (if (api-error? result)
+                      (print-api-error result)
+                      (printf "Relation removed: ~A\n" relation-id)))
+                (printf "Deletion cancelled.\n"))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 (define (cmd-issue-relations id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let ((issue (get-issue id)))
-            (if issue
-                (let ((relations (get-issue-relations id)))
-                  (if (null? relations)
-                      (printf "Issue ~A has no relations.\n" id)
-                      (begin
-                        (printf "Relations for issue ~A:\n\n" id)
-                        (printf "ID                      | Source                 | Relation      | Target\n")
-                        (printf "------------------------+------------------------+---------------+------------------------\n")
-                        (for-each
-                         (lambda (rel)
-                           (let* ((rel-id (issue-relation-id rel))
-                                  (source (issue-relation-source-id rel))
-                                  (target (issue-relation-target-id rel))
-                                  (rtype (relation-type->string (issue-relation-type rel)))
-                                  (is-source? (string=? source id)))
-                             (printf "~A | ~A | ~A | ~A\n"
-                                     (string-pad-right rel-id 23)
-                                     (string-pad-right 
-                                      (if is-source? 
-                                          (string-append source " (this)")
-                                          source)
-                                      23)
-                                     (string-pad-right rtype 14)
-                                     (if is-source? 
-                                         target 
-                                         (string-append target " (this)")))))
-                         relations))))
-                (printf "Issue not found: ~A\n" id))))
+        (let ((result (api:issue-relations token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((rels (api-data result)))
+                (if (null? rels)
+                    (printf "Issue ~A has no relations.\n" id)
+                    (format-relation-table rels id)))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;;; Advanced search commands
+
+;;; Search commands
 
 (define (cmd-search query-string)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
-          (let* ((criteria (parse-search-query query-string))
-                 (issues (search-issues query-string)))
-            (if (null? issues)
-                (printf "No issues found matching the search criteria.\n")
-                (begin
-                  (printf "Found ~A issue(s):\n\n" (length issues))
-                  (printf "ID                      | Title                   | Status     | Comments\n")
-                  (printf "------------------------+------------------------+------------+----------\n")
-                  (for-each 
-                   (lambda (issue)
-                     (let* ((id (issue-id issue))
-                            (fields (issue-fields issue))
-                            (title (or (alist-ref 'title fields) ""))
-                            (status (or (alist-ref 'status fields) ""))
-                            (comment-count (length (issue-comments issue))))
-                       (printf "~A | ~A | ~A | ~A\n"
-                               (string-pad-right (if (> (string-length id) 23)
-                                                     (string-append (substring id 0 19) "...")
-                                                     id)
-                                                 23)
-                               (string-pad-right (if (> (string-length title) 22)
-                                                     (string-append (substring title 0 19) "...")
-                                                     title)
-                                                 22)
-                               (string-pad-right status 10)
-                               comment-count)))
-                   issues)))))
+        (let ((result (api:search-issues token query-string)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((issues (api-data result)))
+                (if (null? issues)
+                    (printf "No issues found matching the search criteria.\n")
+                    (begin
+                      (printf "Found ~A issue(s):\n\n" (length issues))
+                      (format-issue-table issues))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Interactive search command with prompts
 (define (cmd-search-interactive)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "list_issues"
+        (begin
           (printf "\nAdvanced Search\n")
           (printf "===============\n\n")
           (printf "Search operators:\n")
           (printf "  :  equals (e.g., status:open)\n")
-          (printf "  ~~ contains (e.g., title~~bug)\n")
+           (printf "  ~~  contains (e.g., title~~bug)\n")
           (printf "  ^  starts with (e.g., title^feat)\n")
           (printf "  $  ends with\n")
           (printf "  >  greater than (e.g., created>2024-01-01)\n")
@@ -1283,133 +1184,100 @@
           (printf "Examples:\n")
           (printf "  'status:open priority:high'\n")
           (printf "  'project:myproject status:closed'\n")
-          (printf "  'title~~crash created>1700000000'\n")
+           (printf "  'title~~crash created>1700000000'\n")
           (printf "  'label:bug'\n\n")
           (let ((query (prompt "Enter search query (or press Enter to cancel)")))
             (if (string=? query "")
                 (printf "Search cancelled.\n")
-                (cmd-search query)))))
-        (printf "Not logged in. Please login first with 'login' command.\n")))
+                (cmd-search query))))
+        (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;;; Attachment management commands
 
-;; Command to attach a file to a comment
+;;; Attachment commands
+
 (define (cmd-attach-file)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "comment_issue"
-          (let* ((comment-id (prompt "Comment ID"))
-                 (filepath (prompt "File path")))
-            (if (not (file-exists? filepath))
-                (printf "File not found: ~A\n" filepath)
-                (let ((comment-exists
-                       (not (null? (sqlite3:map-row
-                                    (lambda (val) val)
-                                    (get-db) "SELECT 1 FROM comments WHERE id = ?"
-                                    comment-id)))))
-                  (if (not comment-exists)
-                      (printf "Comment not found: ~A\n" comment-id)
-                      (begin
-                        (printf "Attaching file: ~A...\n" filepath)
-                        (let ((attachment (file->attachment filepath comment-id)))
-                          (save-attachment attachment)
-                          (printf "File attached successfully.\n")
-                          (printf "  Attachment ID: ~A\n" (attachment-id attachment))
-                          (printf "  Filename: ~A\n" (attachment-filename attachment))
-                          (printf "  Content type: ~A\n" (attachment-content-type attachment))
-                          (printf "  Size: ~A\n"
-                                  (format-file-size (get-attachment-size attachment))))))))))
+        (let* ((comment-id (prompt "Comment ID"))
+               (filepath (prompt "File path")))
+          (if (not (file-exists? filepath))
+              (printf "File not found: ~A\n" filepath)
+              (let ((result (api:attach-file token comment-id filepath)))
+                (if (api-error? result)
+                    (print-api-error result)
+                    (let ((a (api-data result)))
+                      (printf "File attached successfully.\n")
+                      (printf "  Attachment ID: ~A\n" (alist-get 'id a))
+                      (printf "  Filename: ~A\n" (alist-get 'filename a))
+                      (printf "  Content type: ~A\n" (alist-get 'content-type a))
+                      (printf "  Size: ~A\n"
+                              (format-file-size (get-attachment-size
+                                                 (get-attachment (alist-get 'id a))))))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to view attachment details
 (define (cmd-view-attachment id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let ((attachment (get-attachment id)))
-            (if attachment
-                (begin
-                  (printf "Attachment ID: ~A\n" (attachment-id attachment))
-                  (printf "Comment ID: ~A\n" (attachment-comment-id attachment))
-                  (printf "Filename: ~A\n" (attachment-filename attachment))
-                  (printf "Content type: ~A\n" (attachment-content-type attachment))
-                  (printf "Size: ~A\n" (format-file-size (get-attachment-size attachment))))
-                (printf "Attachment not found: ~A\n" id))))
+        (let ((result (api:get-attachment token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((a (api-data result)))
+                (printf "Attachment ID: ~A\n" (alist-get 'id a))
+                (printf "Comment ID: ~A\n" (alist-get 'comment-id a))
+                (printf "Filename: ~A\n" (alist-get 'filename a))
+                (printf "Content type: ~A\n" (alist-get 'content-type a))
+                (printf "Size: ~A\n"
+                        (format-file-size (get-attachment-size
+                                           (get-attachment (alist-get 'id a))))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to download an attachment
 (define (cmd-download-attachment)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let* ((attachment-id (prompt "Attachment ID"))
-                 (output-path (prompt "Output path (directory or file)"))
-                 (attachment (get-attachment attachment-id)))
-            (if attachment
-                (let ((full-path (attachment->file attachment output-path)))
-                  (printf "Attachment saved to: ~A\n" full-path))
-                (printf "Attachment not found: ~A\n" attachment-id))))
+        (let* ((attachment-id (prompt "Attachment ID"))
+               (output-path (prompt "Output path (directory or file)"))
+               (result (api:download-attachment token attachment-id output-path)))
+          (if (api-error? result)
+              (print-api-error result)
+              (printf "Attachment saved to: ~A\n" (cadr result))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to list attachments for a comment
 (define (cmd-comment-attachments)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "view_issue"
-          (let* ((comment-id (prompt "Comment ID"))
-                 (attachments (list-attachments-for-comment comment-id)))
-            (if (null? attachments)
-                (printf "No attachments found for comment ~A\n" comment-id)
-                (begin
-                  (printf "Attachments for comment ~A:\n\n" comment-id)
-                  (printf "ID                      | Filename                | Content Type         | Size\n")
-                  (printf "------------------------+-------------------------+----------------------+----------\n")
-                  (for-each
-                   (lambda (att)
-                     (let* ((id (car att))
-                            (cid (cadr att))
-                            (filename (caddr att))
-                            (content-type (cadddr att))
-                            (full-att (get-attachment id))
-                            (size (if full-att
-                                     (format-file-size (get-attachment-size full-att))
-                                     "Unknown")))
-                       (printf "~A | ~A | ~A | ~A\n"
-                               (string-pad-right (if (> (string-length id) 23)
-                                                   (string-append (substring id 0 20) "...")
-                                                   id)
-                                               23)
-                               (string-pad-right (if (> (string-length filename) 24)
-                                                   (string-append (substring filename 0 21) "...")
-                                                   filename)
-                                               24)
-                               (string-pad-right (if (> (string-length content-type) 21)
-                                                   (string-append (substring content-type 0 18) "...")
-                                                   content-type)
-                                               21)
-                               size)))
-                   attachments)))))
+        (let* ((comment-id (prompt "Comment ID"))
+               (result (api:comment-attachments token comment-id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (let ((attachments (api-data result)))
+                (if (null? attachments)
+                    (printf "No attachments found for comment ~A\n" comment-id)
+                    (begin
+                      (printf "Attachments for comment ~A:\n\n" comment-id)
+                      (format-attachment-table attachments))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
-;; Command to delete an attachment
 (define (cmd-delete-attachment id)
   (let ((token (load-session-token)))
     (if token
-        (with-user-session token "update_issue"
-          (let ((attachment (get-attachment id)))
-            (if attachment
-                (begin
-                  (printf "Are you sure you want to delete attachment '~A'? (y/n) "
-                          (attachment-filename attachment))
-                  (flush-output)
-                  (let ((response (read-line)))
-                    (if (string-ci=? response "y")
-                        (begin
-                          (delete-attachment id)
-                          (printf "Attachment deleted: ~A\n" id))
-                        (printf "Deletion cancelled.\n"))))
-                (printf "Attachment not found: ~A\n" id))))
+        (let ((result (api:get-attachment token id)))
+          (if (api-error? result)
+              (print-api-error result)
+              (begin
+                (printf "Are you sure you want to delete attachment '~A'? (y/n) "
+                        (alist-get 'filename (api-data result)))
+                (flush-output)
+                (let ((response (read-line)))
+                  (if (string-ci=? response "y")
+                      (let ((r2 (api:delete-attachment token id)))
+                        (if (api-error? r2)
+                            (print-api-error r2)
+                            (printf "Attachment deleted: ~A\n" id)))
+                      (printf "Deletion cancelled.\n"))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+
+;;; Help
 
 (define (show-help)
   (printf "Scrutiny CLI - Command-line interface for the Scrutiny issue tracker\n\n")
@@ -1453,7 +1321,7 @@
   (printf "  project-stats         Show statistics for a project\n")
   (printf "  update-project-repo   Update project repository information\n")
   (printf "  project-activity      Show recent activity from the project repository\n")
-   (printf "\nLabel commands:\n")
+  (printf "\nLabel commands:\n")
   (printf "  create-label          Create a new label\n")
   (printf "  labels                List all labels (optionally filtered by project)\n")
   (printf "  delete-label <id>     Delete a label\n")
@@ -1474,19 +1342,29 @@
   (printf "\nGeneral commands:\n")
   (printf "  help                  Show this help message\n"))
 
-;; Main function
+;;; Initialize authentication
+(define (init-auth)
+  (let ((auth-provider (create-local-auth-provider (get-db))))
+    (set-auth-provider! auth-provider)))
+
+;; Initialize session management
+(define (init-session)
+  (let ((session-provider (create-db-session-provider (get-db))))
+    (set-session-provider! session-provider)))
+
+;;; Main function
+
 (define (main args)
 
   (ensure-db)
 
-  (init-auth)  ; Initialize authentication
-  (init-session) ; Initialize session management
+  (init-auth)
+  (init-session)
   (init-project-db (get-db))
   (init-label-db (get-db))
   (init-relation-db (get-db))
   (init-search-db (get-db))
   
-  ;; Auto-refresh session when commands are run
   (maybe-refresh-session)
   
   (if (null? args)
@@ -1579,9 +1457,9 @@
                                      (printf "Error: delete-attachment requires an attachment ID\n")
                                      (cmd-delete-attachment (car args))))
 
-           ((help) (show-help))
-          (else (printf "Unknown command: ~A\n\n" command)
-                (show-help))))))
+            ((help) (show-help))
+           (else (printf "Unknown command: ~A\n\n" command)
+                 (show-help))))))
 
 ;; Run the main function with command-line arguments
 (main (command-line-arguments))
