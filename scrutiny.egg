@@ -13,6 +13,7 @@
                sqlite3 json openssl
                spiffy intarweb uri-common
                sxml-transforms awful
+               matchable
                )
 
  (author "Ivan Raikov")
@@ -49,18 +50,22 @@
                           "scrutiny-lib"
                           "label-management"
                           "project-management"))
-              (extension scrutiny-api (csc-options "-O3" "-d1")
-                         (component-dependencies
-                          "scrutiny-lib"
-                          "auth-interface"
-                          "session-interface"
-                          "db-session-provider"
-                          "local-auth-provider"
-                          "project-management"
-                          "label-management"
-                          "issue-relations"
-                          "advanced-search"))
-              (program scrutiny
+               (extension scrutiny-api (csc-options "-O3" "-d1")
+                          (component-dependencies
+                           "scrutiny-lib"
+                           "auth-interface"
+                           "session-interface"
+                           "db-session-provider"
+                           "local-auth-provider"
+                           "project-management"
+                           "label-management"
+                           "issue-relations"
+                           "advanced-search"))
+               (extension scrutiny-rest (csc-options "-O3" "-d1")
+                          (component-dependencies
+                           "scrutiny-api"
+                           "scrutiny-lib"))
+               (program scrutiny
                        (source "scrutiny-cli.scm")
                         (component-dependencies
                          "scrutiny-lib"

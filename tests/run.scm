@@ -8,22 +8,30 @@
         (chicken time)
         (chicken format)
         (chicken string)
+        (chicken port)
         (prefix sqlite3 sqlite3:)
         srfi-1
         srfi-13
-         test
-          scrutiny-lib
-          credentials
-          project-management
-          label-management
-          issue-relations
-          advanced-search
-          auth-interface
-          local-auth-provider
-          session-interface
-          db-session-provider
-          scrutiny-api
-          )
+        srfi-18
+        srfi-69
+        spiffy
+        intarweb
+        uri-common
+        json
+        test
+        scrutiny-lib
+        credentials
+        project-management
+        label-management
+        issue-relations
+        advanced-search
+        auth-interface
+        local-auth-provider
+        session-interface
+        db-session-provider
+        scrutiny-api
+        scrutiny-rest
+        )
 
 ;;; --------------------------------------------------------------------------
 ;;; Test DB setup
@@ -1076,6 +1084,91 @@
         (car (api-dispatch 'not-a-list))))
 
 (test-end "scrutiny-api")
+
+;;; --------------------------------------------------------------------------
+;;; REST API tests
+;;; --------------------------------------------------------------------------
+
+(test-begin "scrutiny-rest")
+
+;; Test utility functions
+(test-group "utility functions"
+  (test-group "extract-bearer-token"
+    (test "extract-bearer-token is a procedure" #t
+          (procedure? extract-bearer-token)))
+
+  (test-group "json->sexp"
+    (test "converts simple object"
+          '((name . "test") (value . 123))
+          (json->sexp '((name . "test") (value . 123))))
+    (test "handles empty object" '() (json->sexp '())))
+
+  (test-group "sexp->json"
+    (test "converts alist to hash-table"
+          #t
+          (hash-table? (sexp->json '((name . "test") (value . 123))))))
+
+  (test-group "path-match"
+    (test "matches exact path" #t
+          (receive (matched bindings)
+              (path-match '("api" "v1" "issues") '("api" "v1" "issues"))
+            matched))
+    (test "extracts path parameters"
+          '((id . "123"))
+          (receive (matched bindings)
+              (path-match '("issues" id) '("issues" "123"))
+            bindings))
+    (test "rejects non-matching path" #f
+          (receive (matched bindings)
+              (path-match '("api" "v1") '("api" "v2"))
+            matched)))
+
+  (test-group "query-params->alist"
+    (test "parses simple query" '((q . "search"))
+          (query-params->alist "q=search"))
+    (test "handles empty query" '()
+          (query-params->alist ""))
+    (test "decodes URL encoding"
+          '((q . "hello world"))
+          (query-params->alist "q=hello%20world"))))
+
+;; Test API result conversion
+(test-group "api-result->json"
+  (test "converts error result"
+        '((success . #f) (error . "test error"))
+        (api-result->json '(error "test error")))
+  (test "converts ok result"
+        '((success . #t) (message . "done"))
+        (api-result->json '(ok "done")))
+  (test "converts issues result - success flag"
+        #t
+        (let ((result (api-result->json '(issues ((id . "1"))))))
+          (and (pair? result)
+               (eqv? (alist-ref 'success result) #t)
+               (hash-table? (alist-ref 'issues result)))))
+  (test "converts issue result - success flag"
+        #t
+        (let ((result (api-result->json '(issue ((id . "1"))))))
+          (and (pair? result)
+               (eqv? (alist-ref 'success result) #t)
+               (hash-table? (alist-ref 'issue result)))))
+  (test "converts projects result - success flag"
+        #t
+        (let ((result (api-result->json '(projects ((id . "p1"))))))
+          (and (pair? result)
+               (eqv? (alist-ref 'success result) #t)
+               (hash-table? (alist-ref 'projects result))))))
+
+;; Test request handlers (with mock token)
+(test-group "auth handlers"
+  (test "auth request handler is a procedure" #t
+        (procedure? handle-auth-request)))
+
+(test-group "issue handlers"
+  (test "issue request handler is a procedure" #t
+        (procedure? handle-issues-request)))
+
+(test-end "scrutiny-rest")
 
 ;;; --------------------------------------------------------------------------
 ;;; Cleanup
