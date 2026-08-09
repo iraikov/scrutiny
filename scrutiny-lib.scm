@@ -86,6 +86,7 @@
         srfi-13
         srfi-69
         base64
+        sql-null
         (prefix sqlite3 sqlite3:)
         auth-interface
         session-interface
@@ -373,7 +374,7 @@
       id timestamp fields)
     
     ;; Save comments
-    (for-each (lambda (x) (save-comment x (*db*))) (issue-comments issue))
+    (for-each (lambda (x) (save-comment x id)) (issue-comments issue))
     
     issue))
   )
@@ -381,11 +382,18 @@
 (define (get-issue id . rest)
   (let-optionals rest ((db-file #f))
   (ensure-db db-file)
-  (let ((result (sqlite3:first-row (*db*) "
+  ;; sqlite3:first-row throws when no row matches -- zero rows is a
+  ;; valid, expected outcome for a lookup by id, so sqlite3:map-row +
+  ;; (null? rows) is used instead (see CLAUDE.md, "Avoid
+  ;; sqlite3:first-row for optional lookups").
+  (let* ((rows (sqlite3:map-row
+                (lambda row row)
+                (*db*) "
                 SELECT id, timestamp, fields
-                FROM issues 
+                FROM issues
                 WHERE id = ?"
-                id)))
+                id))
+         (result (if (null? rows) #f (car rows))))
     (if result
         (let* ((id (car result))
                (timestamp (cadr result))
@@ -416,25 +424,36 @@
 
 ;; Comment related functions
 
-(define (save-comment comment)
+;; issue-id must be the id of the issue this comment (or, for a
+;; recursive reply, its ultimate top-level comment) belongs to --
+;; without it, issue_id was previously always stored as "", which
+;; meant get-comments-for-issue's "WHERE issue_id = ?" could never
+;; match a real id and comments silently vanished on any fresh reload.
+(define (save-comment comment issue-id)
   (ensure-db)
   (let* ((id (comment-id comment))
          (author (comment-author comment))
          (timestamp (comment-timestamp comment))
          (body (comment-body comment))
          (attachments (attachments->json (comment-attachments comment)))
-         (parent-id (if (null? (comment-replies comment)) 
-                      '() 
+         ;; '() is not a valid sqlite3 bind value (blob/number/boolean/
+         ;; string/sql-null only) -- (sql-null) is, and unlike "" it
+         ;; actually satisfies get-comments-for-issue's
+         ;; "parent_id IS NULL" for top-level comments ("" is not NULL
+         ;; in SQL, so that query would otherwise never match a
+         ;; freshly-saved top-level comment).
+         (parent-id (if (null? (comment-replies comment))
+                      (sql-null)
                       (comment-id (car (comment-replies comment))))))
     (sqlite3:execute (*db*) "
-      INSERT OR REPLACE INTO comments 
+      INSERT OR REPLACE INTO comments
       (id, issue_id, parent_id, author, timestamp, body, attachments)
-      VALUES (?, ?, ?, ?, ?, ?, ?)" 
-      id "" parent-id author timestamp body attachments)
-    
-    ;; Save replies recursively
-    (for-each save-comment (comment-replies comment))
-    
+      VALUES (?, ?, ?, ?, ?, ?, ?)"
+      id issue-id parent-id author timestamp body attachments)
+
+    ;; Save replies recursively -- replies belong to the same issue.
+    (for-each (lambda (r) (save-comment r issue-id)) (comment-replies comment))
+
     comment))
 
 (define (get-comments-for-issue issue-id)

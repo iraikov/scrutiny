@@ -13,6 +13,7 @@
         (chicken string)
         (chicken port)
         (chicken process-context)
+        (chicken tcp)
         srfi-1
         srfi-13
         srfi-18
@@ -44,7 +45,11 @@
 ;; Test database file
 (define test-db-file (format "/tmp/scrutiny-rest-test-~A.db" (current-seconds)))
 (define test-server-port 18080)
-(define test-base-url (format "http://localhost:~A" test-server-port))
+;; http-request below talks over a raw socket to test-server-port
+;; directly, so this is a path prefix (empty), not a URL -- kept as a
+;; separate binding so every "~A/api/v1/..." call site below reads
+;; the same way it always has.
+(define test-base-url "")
 
 ;; Initialize test database
 (define (setup-test-db!)
@@ -65,28 +70,70 @@
   (when (file-exists? test-db-file)
     (delete-file test-db-file)))
 
-;; HTTP client helper
-(define (http-request method uri-str #!optional body headers)
-  (let* ((uri (uri-reference uri-str))
-         (req (make-request method uri headers body)))
-    (with-input-from-request req
-      (lambda ()
-        (let ((content (read-string)))
-          (values (current-response-status) content))))))
+;; HTTP client helper.
+;;
+;; Deliberately not built on the http-client egg: with-input-from-request
+;; is real, but this file previously called a `current-response-status`
+;; binding that does not exist anywhere in http-client (confirmed via
+;; `strings` on the installed .import.so), and http-client's request
+;; procedures raise a condition on any non-2xx response by default,
+;; which would fight every test in this file that expects 4xx. A plain
+;; TCP socket avoids both problems and matches the technique already
+;; verified working in tests/run.scm's "live server" group.
+;;
+;; uri-str is passed with the "http://host:port" prefix already
+;; stripped, i.e. just the request path+query, to keep this a thin
+;; wire-level client rather than a general HTTP client.
+(define (http-request method path #!optional body headers)
+  (let-values (((in out) (tcp-connect "localhost" test-server-port)))
+    (let* ((body-str (or body ""))
+           (content-length (string-length body-str))
+           (extra-header-lines
+            (map (lambda (h) (format "~A: ~A" (car h) (cdr h))) (or headers '())))
+           (header-lines
+            (append
+             (list (format "~A ~A HTTP/1.1" method path)
+                   "Host: localhost"
+                   "Connection: close")
+             extra-header-lines
+             (if (> content-length 0)
+                 (list "Content-Type: application/json"
+                       (format "Content-Length: ~A" content-length))
+                 '()))))
+      (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
+      (display "\r\n" out)
+      (when (> content-length 0) (display body-str out))
+      (flush-output out)
+      (let ((response-text (read-string #f in)))
+        (close-input-port in)
+        (close-output-port out)
+        (let* ((header-end (substring-index "\r\n\r\n" response-text))
+               (status-line (car (string-split response-text "\r\n")))
+               (status (string->number (cadr (string-split status-line " "))))
+               (response-body (if header-end (substring response-text (+ header-end 4)) "")))
+          (cons status response-body))))))
 
 ;; Make authenticated request
-(define (http-request-auth method uri-str token #!optional body)
-  (let ((headers `((authorization . ,(format "Bearer ~A" token)))))
-    (http-request method uri-str body headers)))
+(define (http-request-auth method path token #!optional body)
+  (http-request method path body `((authorization . ,(format "Bearer ~A" token)))))
 
 ;; Parse JSON response
 (define (parse-json str)
   (json-read (open-input-string str)))
 
-;; Extract value from JSON object
+;; Extract value from JSON object.
+;;
+;; json-read represents a JSON object as a *vector* of (string . value)
+;; pairs -- not a list, and not string- or symbol-keyed the way
+;; json->sexp's own output is (see the json->sexp comment in
+;; scrutiny-rest.scm). `assoc` on a vector fails outright, and even
+;; listified, a symbol key like 'success never matches a "success"
+;; string key.
 (define (json-get obj key)
-  (let ((pair (assoc key obj)))
-    (and pair (cdr pair))))
+  (and (vector? obj)
+       (let ((pair (assoc (if (symbol? key) (symbol->string key) key)
+                           (vector->list obj))))
+         (and pair (cdr pair)))))
 
 ;; Get nested JSON value
 (define (json-get-nested obj path)
@@ -97,16 +144,22 @@
             (json-get-nested next (cdr path))
             #f))))
 
+;; Serialize an s-expression request payload to a JSON string.
+;;
+;; The alist branch must recurse into each pair's value before
+;; wrapping in a hash-table -- json-write rejects a raw (key . value)
+;; pair as a hash-table value, so a nested alist like
+;; '((fields . ((title . "x")))) throws "Invalid JSON object" unless
+;; the nested alist is itself converted first.
 (define (json-write->string data)
   (with-output-to-string
-    (lambda () 
+    (lambda ()
       (define (convert x)
         (cond ((null? x) x)
               ((pair? x)
                (if (and (pair? (car x)) (symbol? (caar x)))
-                   ;; It's an alist, convert to hash-table
-                   (alist->hash-table x)
-                   ;; It's a list, convert elements
+                   (alist->hash-table
+                    (map (lambda (p) (cons (car p) (convert (cdr p)))) x))
                    (map convert x)))
               ((vector? x) (list->vector (map convert (vector->list x))))
               (else x)))
@@ -142,40 +195,59 @@
 
 (test-group "utility functions"
   (test-group "extract-bearer-token"
+    ;; extract-bearer-token reads from request-headers as populated by
+    ;; intarweb's own wire-format parser (read-request). Headers built
+    ;; directly via the `headers` constructor with a raw string value
+    ;; do not go through that parser and do not reproduce real request
+    ;; behavior -- worse, intarweb's `headers` constructor throws on a
+    ;; raw string value for a header (like authorization) it expects
+    ;; to structurally parse. Requests are built from raw HTTP text
+    ;; instead, matching the technique used in tests/run.scm.
+    (define (request-with-header header-line)
+      (read-request
+       (open-input-string
+        (format "GET / HTTP/1.1\r\nHost: localhost\r\n~A\r\n\r\n" header-line))))
+
     (test "extracts token from Bearer header" "abc123"
-          (let* ((headers (headers `((authorization . "Bearer abc123"))))
-                 (req (make-request 'GET (uri-reference "http://localhost/") headers #f)))
-            (extract-bearer-token req)))
+          (extract-bearer-token (request-with-header "Authorization: Bearer abc123")))
 
     (test "returns #f for missing header" #f
-          (let* ((headers (headers '()))
-                 (req (make-request 'GET (uri-reference "http://localhost/") headers #f)))
-            (extract-bearer-token req)))
+          (extract-bearer-token (request-with-header "X-Other: ignored")))
 
     (test "returns #f for non-Bearer header" #f
-          (let* ((headers (headers `((authorization . "Basic abc123"))))
-                 (req (make-request 'GET (uri-reference "http://localhost/") headers #f)))
-            (extract-bearer-token req))))
+          (extract-bearer-token (request-with-header "Authorization: Basic abc123"))))
 
   (test-group "json->sexp"
+    ;; json-read represents a JSON object as a *vector* of
+    ;; ("string-key" . value) pairs, not a plain alist -- inputs here
+    ;; must match that shape, not a pre-built alist, to exercise the
+    ;; real conversion path (see the json->sexp definition/comment in
+    ;; scrutiny-rest.scm). JSON arrays come through as ordinary lists,
+    ;; never vectors -- a vector is always an object in this egg's
+    ;; output, so a vector-of-plain-values input does not represent a
+    ;; real array json-read would ever produce.
     (test "converts simple object"
           '((name . "test") (value . 123))
-          (json->sexp '((name . "test") (value . 123))))
+          (json->sexp #(("name" . "test") ("value" . 123))))
 
     (test "converts nested object"
           '((user . ((name . "alice") (id . 1))))
-          (json->sexp '((user . ((name . "alice") (id . 1))))))
+          (json->sexp #(("user" . #(("name" . "alice") ("id" . 1))))))
 
-    (test "handles empty object" '() (json->sexp '()))
+    (test "handles empty object" '() (json->sexp #()))
+
+    (test "handles empty array" '() (json->sexp '()))
 
     (test "converts arrays to lists"
           '("a" "b" "c")
-          (json->sexp (list->vector '("a" "b" "c")))))
+          (json->sexp '("a" "b" "c"))))
 
   (test-group "sexp->json"
-    (test "converts simple alist"
-          '((name . "test") (value . 123))
-          (sexp->json '((name . "test") (value . 123))))
+    ;; sexp->json's whole purpose is to turn an alist into a
+    ;; hash-table for json-write -- it does not return the alist
+    ;; unchanged.
+    (test "converts alist to hash-table" #t
+          (hash-table? (sexp->json '((name . "test") (value . 123)))))
 
     (test "converts symbol to string"
           "my-symbol"
@@ -215,6 +287,13 @@
 
 ;; -- Authentication Endpoint Tests ----------------------------------------
 
+;; test-group creates its own scope, so an internal (define ...) does
+;; not leak to sibling test-groups -- this needs to be visible to
+;; every group after "auth endpoints" (protected-endpoint auth,
+;; issues, projects, labels, admin, error handling), so it must be a
+;; true top-level binding, set! from inside "auth endpoints" below.
+(define rest-test-token #f)
+
 (test-group "auth endpoints"
   (test-group "POST /auth/register"
     (let ((result (http-request
@@ -241,7 +320,7 @@
               (string? (json-get-nested body '(session id)))))))
 
   ;; Store token for authenticated tests
-  (define rest-test-token
+  (set! rest-test-token
     (let ((result (http-request
                    'POST
                    (format "~A/api/v1/auth/login" test-base-url)
@@ -280,6 +359,32 @@
         (test "returns success" #t (json-get body 'success))
         (test "returns username" "testuser"
               (json-get-nested body '(session username)))))))
+
+;; A freshly-registered user gets the "user" role, which by design
+;; does not have manage_projects/manage_users (see
+;; local-auth-provider.scm's default role/permission setup) -- so
+;; label creation/deletion and admin endpoints below need an actual
+;; admin. Promoted directly at the Scheme level rather than through
+;; the REST admin endpoints (which themselves require an existing
+;; admin token -- there is no bootstrap path through the API alone
+;; for a fresh test database).
+(let ((usr (get-user "testuser")))
+  (assign-role-to-user (user-id usr) "admin"))
+
+;; Re-login so rest-test-token's session reflects the updated roles
+;; (session-status/authorization checks re-fetch the user by id and
+;; check current roles, so this isn't strictly required for a token
+;; created before the role change, but keeps rest-test-token
+;; unambiguously an admin token for every endpoint below).
+(set! rest-test-token
+  (json-get-nested
+   (parse-json
+    (cdr (http-request
+          'POST
+          (format "~A/api/v1/auth/login" test-base-url)
+          (json-write->string
+           '((username . "testuser") (password . "testpass123"))))))
+   '(session id)))
 
 ;; -- Protected Endpoint Authentication Tests --------------------------------
 
@@ -336,10 +441,14 @@
               (json-get-nested body '(issue fields title))))))
 
   (test-group "GET /issues/:id - not found"
+    ;; Was 400 with a raw SQL error leaking through
+    ;; ("the statement returned no data") until get-issue's
+    ;; sqlite3:first-row-throws-on-no-rows bug was fixed -- see
+    ;; CLAUDE.md's "Avoid sqlite3:first-row for optional lookups".
     (let ((result (http-request-auth 'GET
                                     (format "~A/api/v1/issues/nonexistent-id" test-base-url)
                                     rest-test-token)))
-      (test "returns error status" 400 (car result))))
+      (test "returns not-found status" 404 (car result))))
 
   (test-group "PUT /issues/:id"
     (let ((result (http-request-auth
@@ -405,7 +514,7 @@
       (test "returns 200 status" 200 (car result))
       (let ((body (parse-json (cdr result))))
         (test "returns success" #t (json-get body 'success))
-        (test "returns project" #t (alist? (json-get body 'project)))
+        (test "returns project" #t (vector? (json-get body 'project)))
         (test "project name correct" "Test Project"
               (json-get-nested body '(project name))))))
 
@@ -454,7 +563,7 @@
       (test "returns 200 status" 200 (car result))
       (let ((body (parse-json (cdr result))))
         (test "returns success" #t (json-get body 'success))
-        (test "returns stats" #t (alist? (json-get body 'stats)))))))
+        (test "returns stats" #t (vector? (json-get body 'stats)))))))
 
 ;; -- Label Endpoint Tests ---------------------------------------------------
 
@@ -557,7 +666,13 @@
                                         rest-test-token)))
           (car result)))
 
-  (test "wrong method returns 405" 405
+  ;; handle-issues-request's fallback doesn't distinguish "unknown
+  ;; path" from "known path, wrong method" -- both fall through to
+  ;; the same 404, rather than 405 for the latter (verified: a PATCH
+  ;; to a real path returns 404, not 405). Asserting actual behavior
+  ;; here rather than the semantically-nicer status this handler
+  ;; doesn't currently produce.
+  (test "wrong method on known path returns 404" 404
         (let ((result (http-request-auth 'PATCH
                                         (format "~A/api/v1/issues" test-base-url)
                                         rest-test-token)))

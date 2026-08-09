@@ -10,7 +10,7 @@
  ; A list of eggs scrutiny depends on.
  (dependencies srfi-1 srfi-13 srfi-18 srfi-69
                datatype crypt sha2 base64 pbkdf2
-               sqlite3 json openssl
+               sqlite3 sql-null json openssl
                spiffy intarweb uri-common
                sxml-transforms awful
                matchable

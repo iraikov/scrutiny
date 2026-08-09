@@ -9,6 +9,9 @@
         (chicken format)
         (chicken string)
         (chicken port)
+        (chicken tcp)
+        (chicken condition)
+        (chicken process)
         (prefix sqlite3 sqlite3:)
         srfi-1
         srfi-13
@@ -1056,6 +1059,25 @@
       (test "returns issue tag" 'issue (car result))
       (test "issue id matches" iid (alist-ref 'id (cadr result))))))
 
+(test-group "api:comment-issue"
+  ;; Regression test: save-comment used to always store issue_id as
+  ;; "", so get-comments-for-issue's "WHERE issue_id = ?" could never
+  ;; match a real id -- a comment appeared to save successfully (it's
+  ;; appended to the in-memory issue before the DB write) but vanished
+  ;; on any subsequent, independent lookup. api:get-issue here is a
+  ;; fresh call, not a reuse of anything held from the comment-adding
+  ;; step, so it only passes if the comment actually persisted.
+  (let* ((create-result (api:create-issue api-test-token
+                                           '((title . "Comment Test") (status . "open"))))
+         (iid (alist-ref 'id (cadr create-result)))
+         (comment-result (api:comment-issue api-test-token iid "tester" "a comment")))
+    (test "comment-issue returns ok tag" 'ok (car comment-result))
+    (let* ((reloaded (api:get-issue api-test-token iid))
+           (comments (alist-ref 'comments (cadr reloaded))))
+      (test "comment survives a fresh reload" 1 (length comments))
+      (test "reloaded comment has correct body" "a comment"
+            (alist-ref 'body (car comments))))))
+
 (test-group "api:search-issues"
   (let ((result (api:search-issues api-test-token "status:open")))
     (test "returns issues tag" 'issues (car result))
@@ -1094,14 +1116,42 @@
 ;; Test utility functions
 (test-group "utility functions"
   (test-group "extract-bearer-token"
-    (test "extract-bearer-token is a procedure" #t
-          (procedure? extract-bearer-token)))
+    ;; extract-bearer-token reads from request-headers as populated by
+    ;; intarweb's own wire-format parser (read-request) -- headers
+    ;; built directly via the `headers` constructor with a raw string
+    ;; value do not go through the same parsing path and do not
+    ;; reproduce real request behavior, so requests are built from
+    ;; raw HTTP text here instead.
+    (define (request-with-header header-line)
+      (read-request
+       (open-input-string
+        (format "GET / HTTP/1.1\r\nHost: localhost\r\n~A\r\n\r\n" header-line))))
+
+    (test "extracts token from Bearer header" "abc123"
+          (extract-bearer-token (request-with-header "Authorization: Bearer abc123")))
+
+    (test "returns #f for missing header" #f
+          (extract-bearer-token (request-with-header "X-Other: ignored")))
+
+    (test "returns #f for non-Bearer header" #f
+          (extract-bearer-token (request-with-header "Authorization: Basic abc123"))))
 
   (test-group "json->sexp"
+    ;; json-read represents a JSON object as a vector of
+    ;; ("string-key" . value) pairs, not as a plain alist -- this must
+    ;; match that shape, not a pre-built alist, to exercise the real
+    ;; conversion path.
     (test "converts simple object"
           '((name . "test") (value . 123))
-          (json->sexp '((name . "test") (value . 123))))
-    (test "handles empty object" '() (json->sexp '())))
+          (json->sexp #(("name" . "test") ("value" . 123))))
+    (test "handles empty object" '() (json->sexp #()))
+    (test "handles empty array" '() (json->sexp '()))
+    (test "converts array of strings"
+          '("a" "b")
+          (json->sexp '("a" "b")))
+    (test "converts nested object"
+          '((user . ((name . "alice"))))
+          (json->sexp #(("user" . #(("name" . "alice")))))))
 
   (test-group "sexp->json"
     (test "converts alist to hash-table"
@@ -1168,6 +1218,133 @@
   (test "issue request handler is a procedure" #t
         (procedure? handle-issues-request)))
 
+;; -- Live server integration tests -------------------------------------
+;;
+;; The tests above exercise scrutiny-rest's internal helpers directly;
+;; none of them drive an actual request through the running spiffy
+;; server. That gap is exactly what let the server's HTTP wiring,
+;; auth-token extraction, and request-body reading all be broken at
+;; once while every other test here passed -- so this group starts
+;; the real server and talks to it over a real socket.
+(define rest-test-port 18199)
+
+(define (rest-http-request method path #!optional body token)
+  (let-values (((in out) (tcp-connect "localhost" rest-test-port)))
+    (let* ((body-str (or body ""))
+           (content-length (string-length body-str))
+           (header-lines
+            (filter (lambda (x) x)
+                    (list (format "~A ~A HTTP/1.1" method path)
+                          "Host: localhost"
+                          "Connection: close"
+                          (and token (format "Authorization: Bearer ~A" token))
+                          (and (> content-length 0) "Content-Type: application/json")
+                          (and (> content-length 0)
+                               (format "Content-Length: ~A" content-length))))))
+      (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
+      (display "\r\n" out)
+      (when (> content-length 0) (display body-str out))
+      (flush-output out)
+      (let ((response-text (read-string #f in)))
+        (close-input-port in)
+        (close-output-port out)
+        (let* ((header-end (substring-index "\r\n\r\n" response-text))
+               (status-line (car (string-split response-text "\r\n")))
+               (status (string->number (cadr (string-split status-line " "))))
+               (body (if header-end (substring response-text (+ header-end 4)) "")))
+          (values status
+                  (if (string-null? body) '() (json-read (open-input-string body)))))))))
+
+;; json-read represents a JSON object as a vector of (string . value)
+;; pairs (see the json->sexp comment above) -- not a hash-table and
+;; not string-keyed the way json->sexp's own output is.
+(define (rest-json-ref obj key)
+  (and (vector? obj)
+       (let ((pair (assoc (if (symbol? key) (symbol->string key) key)
+                           (vector->list obj))))
+         (and pair (cdr pair)))))
+
+(test-group "live server"
+  (start-rest-server port: rest-test-port debug: #f)
+  (thread-sleep! 0.3)
+
+  (test "server reports running" #t (rest-server-running?))
+
+  (let-values (((status body) (rest-http-request "GET" "/")))
+    (test "root welcome status" 200 status)
+    (test "root welcome message" "Scrutiny REST API v1" (rest-json-ref body 'message)))
+
+  (let-values (((status body) (rest-http-request "GET" "/issues")))
+    (test "unauthenticated issues rejected" 401 status))
+
+  (let-values (((status body)
+                (rest-http-request
+                 "POST" "/auth/register"
+                 "{\"username\":\"live-test-user\",\"email\":\"live@example.com\",\"password\":\"pw123456\"}")))
+    (test "register succeeds" 200 status)
+    (test "register returns username" "live-test-user"
+          (rest-json-ref (rest-json-ref body 'user) 'username)))
+
+  (let-values (((status body)
+                (rest-http-request
+                 "POST" "/auth/login"
+                 "{\"username\":\"live-test-user\",\"password\":\"pw123456\"}")))
+    (define token (rest-json-ref (rest-json-ref body 'session) 'id))
+    (test "login succeeds" 200 status)
+    (test "login returns a token" #t (string? token))
+
+    (let-values (((status body)
+                  (rest-http-request
+                   "POST" "/issues"
+                   "{\"fields\":{\"title\":\"Live test issue\",\"status\":\"open\"}}"
+                   token)))
+      (define issue-id (rest-json-ref (rest-json-ref body 'issue) 'id))
+      (test "create issue succeeds" 200 status)
+      ;; Regression check for the bug where fields were run through
+      ;; json->sexp twice (once in read-json-body, again at the call
+      ;; site) and every field value was silently replaced with ().
+      (test "created issue keeps field values"
+            "Live test issue"
+            (rest-json-ref (rest-json-ref (rest-json-ref body 'issue) 'fields) 'title))
+
+      (let-values (((status body) (rest-http-request "GET" "/issues" #f token)))
+        (test "list issues succeeds" 200 status)
+        (test "listed issue keeps field values"
+              "Live test issue"
+              (rest-json-ref (rest-json-ref (car (rest-json-ref body 'issues)) 'fields) 'title)))
+
+      (let-values (((status body)
+                    (rest-http-request
+                     "POST" (format "/issues/~A/comments" issue-id)
+                     "{\"author\":\"tester\",\"body\":\"a live comment\"}"
+                     token)))
+        (test "add comment succeeds" 200 status))
+
+      ;; Regression check for save-comment always storing issue_id as
+      ;; "" -- the comment above would appear to succeed either way,
+      ;; but only survives this completely separate GET if it was
+      ;; actually persisted against the real issue id.
+      (let-values (((status body) (rest-http-request "GET" (format "/issues/~A" issue-id) #f token)))
+        (test "re-fetching issue after comment succeeds" 200 status)
+        (let ((comments (rest-json-ref (rest-json-ref body 'issue) 'comments)))
+          (test "comment survives a fresh GET" 1 (length comments))
+          (test "fresh-fetched comment has correct body"
+                "a live comment"
+                (rest-json-ref (car comments) 'body))))
+
+      (let-values (((status body)
+                    (rest-http-request
+                     "PUT" (format "/issues/~A" issue-id)
+                     "{\"fields\":{\"title\":\"Updated live test issue\",\"status\":\"closed\"}}"
+                     token)))
+        (test "update issue succeeds" 200 status)
+        (test "updated issue keeps field values"
+              "Updated live test issue"
+              (rest-json-ref (rest-json-ref (rest-json-ref body 'issue) 'fields) 'title)))))
+
+  (test "server stops successfully" #t
+        (begin (stop-rest-server) (not (rest-server-running?)))))
+
 (test-end "scrutiny-rest")
 
 ;;; --------------------------------------------------------------------------
@@ -1175,5 +1352,23 @@
 ;;; --------------------------------------------------------------------------
 
 (teardown-test-db!)
+
+;;; --------------------------------------------------------------------------
+;;; Full REST endpoint suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-rest-api.scm exercises every REST endpoint (projects,
+;; labels, admin, comments, delete, search, CORS, error-status
+;; mapping) that the "live server" group above doesn't reach. It runs
+;; as a subprocess rather than being loaded here because it defines
+;; several of the same top-level names as this file (test-db-file,
+;; setup-test-db!, teardown-test-db!, http-request, ...) for its own
+;; independent test database and server instance -- loading it into
+;; this same top-level environment would silently clobber those
+;; bindings out from under the tests above.
+(test-begin "scrutiny-rest (full endpoint suite)")
+(test "tests/test-rest-api.scm passes" 0
+      (system "/home/igr/bin/chicken/bin/csi -s tests/test-rest-api.scm"))
+(test-end "scrutiny-rest (full endpoint suite)")
 
 (test-exit)

@@ -106,17 +106,21 @@
 ;;; JSON / S-expression conversion
 ;;; ============================================================
 
-;; Convert a JSON object (alist from json-read) to s-expression alist
+;; Convert json-read's output to a plain s-expression.
+;;
+;; The json egg represents a JSON object as a *vector* of
+;; ("string-key" . value) pairs -- never a list/alist, and vectors
+;; are never used for arrays (JSON arrays come through as ordinary
+;; lists), so vector-ness alone identifies an object. Keys are
+;; converted to symbols to match this codebase's (alist-ref 'field
+;; ...) convention; values keep their native type (JSON strings are
+;; already Scheme strings here, not symbols).
 (define (json->sexp json)
   (cond ((null? json) '())
-        ((pair? json)
-         (if (and (pair? (car json)) (symbol? (caar json)))
-             ;; Already an alist with symbol keys
-             (map (lambda (p) (cons (car p) (json->sexp (cdr p)))) json)
-             ;; Regular list
-             (map json->sexp json)))
         ((vector? json)
-         (map json->sexp (vector->list json)))
+         (map (lambda (p) (cons (string->symbol (car p)) (json->sexp (cdr p))))
+              (vector->list json)))
+        ((pair? json) (map json->sexp json))
         ((string? json) json)
         ((number? json) json)
         ((boolean? json) json)
@@ -188,16 +192,22 @@
 ;;; Request utilities
 ;;; ============================================================
 
-;; Extract Bearer token from Authorization header
+;; Extract Bearer token from Authorization header.
+;;
+;; intarweb parses "Authorization: Bearer <token>" as an RFC 2617
+;; challenge: header-value only returns the scheme symbol ('bearer),
+;; never the token itself. header-params recovers the token, but
+;; intarweb stores it as a lowercased attribute-name symbol -- safe
+;; here because session tokens (see generate-token in
+;; db-session-provider.scm) are always lowercase hyphenated
+;; alphanumerics, so no information is lost.
 (define (extract-bearer-token req)
   (condition-case
-   (let ((auth-header (header-value 'authorization (request-headers req))))
-     (if auth-header
-         (let ((str (if (string? auth-header)
-                        auth-header
-                        (utf8->string auth-header))))
-           (if (string-prefix? "Bearer " str)
-               (string-trim-both (string-drop str 7))
+   (let ((headers (request-headers req)))
+     (if (eq? (header-value 'authorization headers) 'bearer)
+         (let ((params (header-params 'authorization headers)))
+           (if (and (pair? params) (pair? (car params)))
+               (symbol->string (caar params))
                #f))
          #f))
    (e () #f)))
@@ -235,25 +245,21 @@
           (else
            (values #f '())))))
 
-;; Read JSON body from request
+;; Read JSON body from request.
+;;
+;; intarweb already parses content-length into a number and
+;; content-type into a symbol (or #(symbol params) when a charset is
+;; present) -- no utf8->string/string->number conversion is needed
+;; or correct here.
 (define (read-json-body req)
   (condition-case
-   (let ((content-type (header-value 'content-type (request-headers req))))
-     (if (and content-type
-              (string-contains (if (string? content-type)
-                                   content-type
-                                   (utf8->string content-type))
-                              "application/json"))
-         (let* ((content-length
-                 (or (condition-case
-                      (string->number
-                       (utf8->string
-                        (header-value 'content-length (request-headers req))))
-                      (e () 0))
-                     0))
-                (body (if (> content-length 0)
-                          (read-string content-length (request-port req))
-                          "")))
+   (let* ((headers (request-headers req))
+          (content-type (header-value 'content-type headers))
+          (ct-symbol (if (vector? content-type) (vector-ref content-type 0) content-type))
+          (content-length (header-value 'content-length headers)))
+     (if (and (eq? ct-symbol 'application/json)
+              content-length (integer? content-length) (> content-length 0))
+         (let ((body (read-string content-length (request-port req))))
            (if (string-null? body)
                '()
                (json->sexp (json-read (open-input-string body)))))
@@ -263,15 +269,20 @@
 
 ;;; ============================================================
 ;;; Response helpers
+;;;
+;;; Each helper returns a plain (status headers body) list, where
+;;; headers is an alist of (name value) entries -- the shape
+;;; intarweb's `headers` constructor (used internally by spiffy's
+;;; send-response) requires; a dotted-pair alist is rejected.
+;;; content-length is intentionally omitted: send-response computes
+;;; and prepends it itself.
 ;;; ============================================================
 
 ;; Create JSON response
 (define (json-response data #!optional (status 200))
-  (let ((json-string (json-write->string data)))
-    (values
-     (list (cons 'content-type "application/json")
-           (cons 'content-length (string-length json-string)))
-     json-string)))
+  (list status
+        (list (list 'content-type 'application/json))
+        (json-write->string data)))
 
 ;; Create error response
 (define (error-response message #!optional (status 400))
@@ -285,9 +296,15 @@
 (define (api-result->response result)
   (let ((json-data (api-result->json result)))
     (if (and (pair? result) (eq? (car result) 'error))
+        ;; Every not-found error from scrutiny-api.scm is named
+        ;; "<thing>-not-found" (issue-not-found, project-not-found,
+        ;; user-not-found, ...) -- "not-found" is a suffix of that
+        ;; message, never a prefix, so string-prefix? here never
+        ;; matched anything and every not-found case fell through to
+        ;; the generic 400 below.
         (let ((status (cond ((string=? (cadr result) "invalid-session") 401)
                             ((string=? (cadr result) "permission-denied") 403)
-                            ((string-prefix? "not-found" (cadr result)) 404)
+                            ((string-suffix? "not-found" (cadr result)) 404)
                             (else 400))))
           (json-response json-data status))
         (json-response json-data 200))))
@@ -374,10 +391,14 @@
 
     ;; POST endpoints
     (`(POST ("issues"))
+     ;; `body` (and so `fields`) is already the result of json->sexp,
+     ;; applied once in read-json-body -- re-applying it here treated
+     ;; the already-converted alist as raw json-read output and
+     ;; silently dropped every field value.
      (let ((fields (alist-ref 'fields body)))
        (if fields
            (api-result->response
-            (api:create-issue token (json->sexp fields)))
+            (api:create-issue token fields))
            (error-response "Missing required field: fields" 400))))
 
     (`(POST ("issues" ,id "comments"))
@@ -404,10 +425,11 @@
 
     ;; PUT endpoints
     (`(PUT ("issues" ,id))
+     ;; see the POST /issues handler above -- fields is already converted.
      (let ((fields (alist-ref 'fields body)))
        (if fields
            (api-result->response
-            (api:update-issue token id (json->sexp fields)))
+            (api:update-issue token id fields))
            (error-response "Missing required field: fields" 400))))
 
     ;; DELETE endpoints
@@ -644,87 +666,116 @@
 ;;; Main request dispatcher
 ;;; ============================================================
 
-(define (rest-request-handler req)
-  (let* ((method (request-method req))
+;; Route a parsed request to the appropriate handler. Returns a
+;; (status headers body) list -- see "Response helpers" above.
+;;
+;; `path` is a uri-common#uri-path list: a leading '/ symbol marking
+;; an absolute path, followed by string components. A bare "/"
+;; request comes through as (/ "") -- a single empty-string
+;; component, not an empty list -- so that is treated as root too.
+(define (dispatch-rest-request method path query-params body token)
+  (let* ((path-parts0 (if (and (pair? path) (eq? (car path) '/))
+                          (cdr path)
+                          path))
+         (path-parts (if (equal? path-parts0 '(""))
+                          '()
+                          path-parts0)))
+
+    ;; Remove "api" and "v1" prefix if present
+    (let ((components
+           (if (and (>= (length path-parts) 2)
+                    (string=? (car path-parts) "api")
+                    (string=? (cadr path-parts) "v1"))
+               (cddr path-parts)
+               path-parts)))
+
+      (if (null? components)
+          (json-response '((success . #t) (message . "Scrutiny REST API v1")))
+
+          (let ((category (car components)))
+            (case (string->symbol category)
+              ((auth)
+               (handle-auth-request method components query-params body))
+
+              ((issues)
+               (if token
+                   (handle-issues-request method components query-params body token)
+                   (error-response "Authentication required" 401)))
+
+              ((projects)
+               (if token
+                   (handle-projects-request method components query-params body token)
+                   (error-response "Authentication required" 401)))
+
+              ((labels)
+               (if token
+                   (handle-labels-request method components query-params body token)
+                   (error-response "Authentication required" 401)))
+
+              ((relations)
+               (if token
+                   (handle-relations-request method components body token)
+                   (error-response "Authentication required" 401)))
+
+              ((attachments)
+               (if token
+                   (handle-attachments-request method components body token)
+                   (error-response "Authentication required" 401)))
+
+              ((admin)
+               (if token
+                   (handle-admin-request method components body token)
+                   (error-response "Authentication required" 401)))
+
+              (else
+               (error-response "Unknown endpoint category" 404))))))))
+
+;; vhost-map entry point. `continue` is spiffy's fallback continuation
+;; (invoked for spiffy's default static-file handling); the REST API
+;; owns every request, so it is never called here. The request is
+;; read from spiffy's (current-request) parameter -- vhost-map
+;; handlers are not passed the request directly -- and the response
+;; is written via send-response, since spiffy handlers communicate by
+;; side effect, not by returning a value.
+(define (rest-vhost-handler continue)
+  (let* ((req (current-request))
+         (method (request-method req))
          (uri (request-uri req))
-         (path (uri-path uri))
-         (path-str (string-join path "/"))
-         (query-string (uri-query uri))
-         (query-params (query-params->alist query-string))
+         ;; request-uri returns a uri-common URI record. Both
+         ;; uri-common and uri-generic export a `uri-path`/`uri-query`
+         ;; binding with incompatible record expectations, and
+         ;; uri-generic's shadows uri-common's on unqualified use
+         ;; (import order) -- so these must be module-qualified, or
+         ;; they raise "bad argument type" on every real request.
+         ;; uri-common#uri-query also already returns a parsed
+         ;; (symbol . decoded-value) alist, not a raw query string.
+         (path (uri-common#uri-path uri))
+         (path-str (string-join (if (and (pair? path) (eq? (car path) '/)) (cdr path) path) "/"))
+         (query-params (uri-common#uri-query uri))
          (body (read-json-body req))
          (token (extract-bearer-token req)))
 
     (when (rest-server-debug)
-      (printf "~A ~A~%" method path-str))
+      (fprintf (current-error-port) "~A ~A~%" method path-str))
 
-    ;; Handle CORS preflight
-    (if (eq? method 'OPTIONS)
-        (values
-         (list (cons 'access-control-allow-origin "*")
-               (cons 'access-control-allow-methods "GET, POST, PUT, DELETE, OPTIONS")
-               (cons 'access-control-allow-headers "Content-Type, Authorization"))
-         "")
-
-        ;; Route to appropriate handler
-        (condition-case
-         (let ((path-parts (if (and (pair? path) (string=? (car path) ""))
-                              (cdr path)
-                              path)))
-
-           ;; Remove "api" and "v1" prefix if present
-           (let ((components
-                  (if (and (>= (length path-parts) 2)
-                           (string=? (car path-parts) "api")
-                           (string=? (cadr path-parts) "v1"))
-                      (cddr path-parts)
-                      path-parts)))
-
-             (if (null? components)
-                 (json-response '((success . #t) (message . "Scrutiny REST API v1")))
-
-                 (let ((category (car components)))
-                   (case (string->symbol category)
-                     ((auth)
-                      (handle-auth-request method components query-params body))
-
-                     ((issues)
-                      (if token
-                          (handle-issues-request method components query-params body token)
-                          (error-response "Authentication required" 401)))
-
-                     ((projects)
-                      (if token
-                          (handle-projects-request method components query-params body token)
-                          (error-response "Authentication required" 401)))
-
-                     ((labels)
-                      (if token
-                          (handle-labels-request method components query-params body token)
-                          (error-response "Authentication required" 401)))
-
-                     ((relations)
-                      (if token
-                          (handle-relations-request method components body token)
-                          (error-response "Authentication required" 401)))
-
-                     ((attachments)
-                      (if token
-                          (handle-attachments-request method components body token)
-                          (error-response "Authentication required" 401)))
-
-                     ((admin)
-                      (if token
-                          (handle-admin-request method components body token)
-                          (error-response "Authentication required" 401)))
-
-                     (else
-                      (error-response "Unknown endpoint category" 404)))))))
-
-         (e (exn)
-            (let ((msg (condition->string e)))
-              (when (rest-server-debug)
-                (printf "Error: ~A~%" msg))
-              (error-response "Internal server error" 500)))))))
+    (let ((result
+           (if (eq? method 'OPTIONS)
+               ;; CORS preflight
+               (list 200
+                     (list (list 'access-control-allow-origin "*")
+                           (list 'access-control-allow-methods "GET, POST, PUT, DELETE, OPTIONS")
+                           (list 'access-control-allow-headers "Content-Type, Authorization"))
+                     "")
+               (condition-case
+                (dispatch-rest-request method path query-params body token)
+                (e (exn)
+                   (let ((msg (condition->string e)))
+                     (when (rest-server-debug)
+                       (printf "Error: ~A~%" msg))
+                     (error-response "Internal server error" 500)))))))
+      (send-response code: (car result)
+                      headers: (cadr result)
+                      body: (caddr result)))))
 
 
 ;;; ============================================================
@@ -736,8 +787,11 @@
   (rest-server-port port)
   (rest-server-debug debug)
 
-  ;; Set up spiffy handler
-  (root-path "/tmp")
+  ;; spiffy's start-server has no "pass a handler" mode -- it only
+  ;; accepts port/bind-address/listen/accept/addresses keywords.
+  ;; Requests are routed through vhost-map instead, spiffy's actual
+  ;; extension point for handling arbitrary (non-static-file) requests.
+  (vhost-map `((".*" . ,rest-vhost-handler)))
   (server-port port)
 
   ;; Configure access log if debug mode
@@ -750,7 +804,7 @@
      (make-thread
       (lambda ()
         (set! *rest-server-running* #t)
-        (start-server rest-request-handler))
+        (start-server port: port))
       "rest-server")))
 
   (printf "Scrutiny REST API server started on port ~A~%" port)
@@ -767,8 +821,13 @@
 
 (define (rest-server-running?)
   "Check if the REST server is currently running."
+  ;; The server thread spends nearly all its time blocked in accept()
+  ;; waiting for a connection, not in the 'running state -- checking
+  ;; for 'running specifically means this reports #f while the server
+  ;; is actively serving requests. 'dead/'terminated are the only
+  ;; states that actually mean the thread has stopped.
   (and *rest-server-thread*
        (thread? *rest-server-thread*)
-       (eq? (thread-state *rest-server-thread*) 'running)))
+       (not (memq (thread-state *rest-server-thread*) '(dead terminated)))))
 
 )
