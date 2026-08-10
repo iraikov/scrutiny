@@ -1,0 +1,342 @@
+;;; tests/test-web-ui.scm
+;;;
+;;; Unit tests for the scrutiny-web module (browser UI over awful).
+;;;
+;;; Run as an isolated csi subprocess from tests/run.scm, following the
+;;; same precedent as tests/test-rest-api.scm -- this file defines its
+;;; own test-db-file/setup/teardown/http helpers that would otherwise
+;;; clobber tests/run.scm's top-level bindings if loaded inline.
+
+(import scheme
+        (chicken base)
+        (chicken file)
+        (chicken pathname)
+        (chicken io)
+        (chicken time)
+        (chicken format)
+        (chicken string)
+        (chicken port)
+        (chicken tcp)
+        srfi-1
+        srfi-13
+        srfi-18
+        test
+        base64
+        scrutiny-lib
+        scrutiny-api
+        scrutiny-web
+        auth-interface
+        local-auth-provider
+        session-interface
+        db-session-provider
+        project-management
+        label-management
+        issue-relations
+        advanced-search
+        )
+
+;;; --------------------------------------------------------------------------
+;;; Test setup
+;;; --------------------------------------------------------------------------
+
+(define test-db-file (format "/tmp/scrutiny-web-test-~A.db" (current-seconds)))
+(define web-test-port 18280)
+
+(define (setup-test-db!)
+  (ensure-db test-db-file)
+  (init-project-db (get-db))
+  (init-label-db (get-db))
+  (init-relation-db (get-db))
+  (init-search-db (get-db))
+  (set-auth-provider! (create-local-auth-provider (get-db)))
+  (set-session-provider! (create-db-session-provider (get-db))))
+
+(define (teardown-test-db!)
+  (*db-file* "scrutiny.db")
+  (stop-web-server)
+  (thread-sleep! 0.5)
+  (when (file-exists? test-db-file)
+    (delete-file test-db-file)))
+
+;;; --------------------------------------------------------------------------
+;;; Raw-socket HTTP client with cookie capture/replay and form encoding
+;;; --------------------------------------------------------------------------
+
+(define hex-digits "0123456789ABCDEF")
+
+(define (byte->hex n)
+  (string (string-ref hex-digits (quotient n 16))
+          (string-ref hex-digits (remainder n 16))))
+
+(define (form-urlencode-pairs pairs)
+  ;; Minimal application/x-www-form-urlencoded encoder -- good enough
+  ;; for the plain ASCII test fixture values used below.
+  (define (enc s)
+    (with-output-to-string
+      (lambda ()
+        (string-for-each
+         (lambda (c)
+           (cond ((or (char-alphabetic? c) (char-numeric? c))
+                  (write-char c))
+                 ((char=? c #\space) (write-char #\+))
+                 (else (display "%") (display (byte->hex (char->integer c))))))
+         s))))
+  (string-intersperse
+   (map (lambda (p) (string-append (enc (car p)) "=" (enc (cdr p)))) pairs)
+   "&"))
+
+(define (web-http-request method path #!optional body cookie)
+  (let-values (((in out) (tcp-connect "localhost" web-test-port)))
+    (let* ((body-str (or body ""))
+           (content-length (string-length body-str))
+           (header-lines
+            (filter (lambda (x) x)
+                    (list (format "~A ~A HTTP/1.1" method path)
+                          "Host: localhost"
+                          "Connection: close"
+                          (and cookie (format "Cookie: ~A" cookie))
+                          (and (> content-length 0)
+                               "Content-Type: application/x-www-form-urlencoded")
+                          (and (> content-length 0)
+                               (format "Content-Length: ~A" content-length))))))
+      (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
+      (display "\r\n" out)
+      (when (> content-length 0) (display body-str out))
+      (flush-output out)
+      (let ((response-text (read-string #f in)))
+        (close-input-port in)
+        (close-output-port out)
+        (let* ((header-end (substring-index "\r\n\r\n" response-text))
+               (headers-text (if header-end (substring response-text 0 header-end) ""))
+               (status-line (car (string-split response-text "\r\n")))
+               (status (string->number (cadr (string-split status-line " "))))
+               (resp-body (if header-end (substring response-text (+ header-end 4)) "")))
+          (values status headers-text resp-body))))))
+
+(define (parse-headers headers-text)
+  (filter-map
+   (lambda (line)
+     (let ((idx (substring-index ":" line)))
+       (and idx
+            (cons (string-trim-both (substring line 0 idx))
+                  (string-trim-both (substring line (+ idx 1)))))))
+   (cdr (string-split headers-text "\r\n"))))
+
+(define (header-ref headers name)
+  (let ((pair (find (lambda (p) (string-ci=? (car p) name)) headers)))
+    (and pair (cdr pair))))
+
+;; A request result: (status location cookie-value headers body)
+(define (do-request method path #!optional body cookie)
+  (let-values (((status headers-text resp-body) (web-http-request method path body cookie)))
+    (let* ((headers (parse-headers headers-text))
+           (location (header-ref headers "Location"))
+           (set-cookie-raw (header-ref headers "Set-Cookie"))
+           (set-cookie (and set-cookie-raw
+                            (let ((semi (substring-index ";" set-cookie-raw)))
+                              (if semi (substring set-cookie-raw 0 semi) set-cookie-raw)))))
+      (list status location set-cookie headers resp-body))))
+
+(define (result-status r) (list-ref r 0))
+(define (result-location r) (list-ref r 1))
+(define (result-cookie r) (list-ref r 2))
+(define (result-headers r) (list-ref r 3))
+(define (result-body r) (list-ref r 4))
+(define (result-header r name) (header-ref (result-headers r) name))
+
+(define (path-last-segment path)
+  (last (string-split path "/")))
+
+(define (extract-csrf-token html)
+  (let ((idx (substring-index "name=\"csrf_token\"" html)))
+    (and idx
+         (let ((val-idx (substring-index "value=\"" html idx)))
+           (and val-idx
+                (let* ((start (+ val-idx (string-length "value=\"")))
+                       (end (substring-index "\"" html start)))
+                  (and end (substring html start end))))))))
+
+;;; --------------------------------------------------------------------------
+;;; Fixtures
+;;; --------------------------------------------------------------------------
+
+(define admin-username "webadmin")
+(define admin-password "webadminpass123")
+(define plain-username "webuser")
+(define plain-password "webuserpass123")
+
+(define (seed-users!)
+  ;; A freshly-registered user only gets the default "user" role --
+  ;; there is no bootstrap path through the API alone for a fresh test
+  ;; database (api:register-admin itself requires an existing admin
+  ;; token). Promote the designated admin user directly at the Scheme
+  ;; level, following the same pattern tests/test-rest-api.scm uses.
+  (api:register admin-username "webadmin@example.com" admin-password)
+  (api:register plain-username "webuser@example.com" plain-password)
+  (let ((usr (get-user admin-username)))
+    (assign-role-to-user (user-id usr) "admin")))
+
+;;; --------------------------------------------------------------------------
+;;; Tests
+;;; --------------------------------------------------------------------------
+
+(setup-test-db!)
+(seed-users!)
+(start-web-server port: web-test-port debug: #f)
+(thread-sleep! 0.3)
+
+(test-begin "scrutiny-web")
+
+(test "server reports running" #t (web-server-running?))
+
+;; 1. Unauthenticated redirect
+(let ((r (do-request "GET" "/issues")))
+  (test "unauthenticated /issues redirects" 302 (result-status r))
+  (test "unauthenticated /issues redirects to /login" "/login" (result-location r)))
+
+;; 2. Login sets cookie
+(define admin-cookie #f)
+(let* ((r1 (do-request "GET" "/login"))
+       (body (form-urlencode-pairs `(("username" . ,admin-username) ("password" . ,admin-password))))
+       (r2 (do-request "POST" "/login" body)))
+  (test "login POST does not error" #t (< (result-status r2) 400))
+  (test-assert "login sets a cookie" (result-cookie r2))
+  (set! admin-cookie (result-cookie r2)))
+
+;; 3. Authenticated access works
+(let ((r (do-request "GET" "/issues" #f admin-cookie)))
+  (test-assert "authenticated /issues is not a redirect" (< (result-status r) 300)))
+
+;; helper: GET a page and scrape its csrf token, using the given cookie
+(define (csrf-for path cookie)
+  (extract-csrf-token (result-body (do-request "GET" path #f cookie))))
+
+;; 4. Issue CRUD round-trip with independent re-fetch
+(define created-issue-id #f)
+(let* ((csrf (csrf-for "/issues/new" admin-cookie))
+       (body (form-urlencode-pairs
+              `(("title" . "Test Issue One") ("status" . "Open")
+                ("priority" . "High") ("description" . "First test issue")
+                ("csrf_token" . ,csrf))))
+       (r (do-request "POST" "/issues" body admin-cookie)))
+  (test-assert "create issue redirects" (result-location r))
+  (set! created-issue-id (path-last-segment (result-location r))))
+
+(let ((r (do-request "GET" (string-append "/issues/" created-issue-id) #f admin-cookie)))
+  (test-assert "created issue title appears on independent re-fetch"
+    (substring-index "Test Issue One" (result-body r))))
+
+;; 5. Comment persists across a fresh GET
+(let* ((path (string-append "/issues/" created-issue-id))
+       (csrf (csrf-for path admin-cookie))
+       (body (form-urlencode-pairs `(("body" . "A distinctive comment body")
+                                      ("csrf_token" . ,csrf))))
+       (post-r (do-request "POST" (string-append path "/comments") body admin-cookie))
+       (get-r (do-request "GET" path #f admin-cookie)))
+  (test-assert "comment persists across a fresh GET"
+    (substring-index "A distinctive comment body" (result-body get-r))))
+
+;; 5b. CSRF negative test: missing token is rejected, and the state is unchanged
+(let* ((path (string-append "/issues/" created-issue-id))
+       (body (form-urlencode-pairs `(("body" . "Should never appear"))))
+       (post-r (do-request "POST" (string-append path "/comments") body admin-cookie))
+       (get-r (do-request "GET" path #f admin-cookie)))
+  (test-assert "missing csrf token is rejected"
+    (substring-index "Invalid request" (result-body post-r)))
+  (test-assert "comment with missing csrf token was not persisted"
+    (not (substring-index "Should never appear" (result-body get-r)))))
+
+;; 6. Edit and delete
+(let* ((edit-path (string-append "/issues/" created-issue-id "/edit"))
+       (csrf (csrf-for edit-path admin-cookie))
+       (body (form-urlencode-pairs
+              `(("title" . "Updated Issue Title") ("status" . "Resolved")
+                ("priority" . "Low") ("description" . "Updated description")
+                ("csrf_token" . ,csrf))))
+       (post-r (do-request "POST" edit-path body admin-cookie))
+       (get-r (do-request "GET" (string-append "/issues/" created-issue-id) #f admin-cookie)))
+  (test-assert "edited issue shows updated title"
+    (substring-index "Updated Issue Title" (result-body get-r))))
+
+(let* ((view-path (string-append "/issues/" created-issue-id))
+       (delete-path (string-append view-path "/delete"))
+       (csrf (csrf-for view-path admin-cookie))
+       (body (form-urlencode-pairs `(("csrf_token" . ,csrf))))
+       (post-r (do-request "POST" delete-path body admin-cookie))
+       (get-r (do-request "GET" view-path #f admin-cookie)))
+  (test-assert "deleted issue no longer shows its title on re-fetch"
+    (not (substring-index "Updated Issue Title" (result-body get-r)))))
+
+;; 7. Attachment download
+(let* ((admin-session (api:login admin-username admin-password 60))
+       (admin-token (alist-ref 'id (cadr admin-session)))
+       (issue-r (let* ((csrf (csrf-for "/issues/new" admin-cookie))
+                       (body (form-urlencode-pairs
+                              `(("title" . "Attachment Host Issue") ("status" . "Open")
+                                ("priority" . "Medium") ("description" . "")
+                                ("csrf_token" . ,csrf)))))
+                  (do-request "POST" "/issues" body admin-cookie)))
+       (issue-id (path-last-segment (result-location issue-r)))
+       (comment-result (api:comment-issue admin-token issue-id admin-username "comment for attachment"))
+       (comment-id (cadr comment-result))
+       (attach-content "hello attachment world")
+       (tmp-path (format "/tmp/scrutiny-web-test-attach-~A.txt" (current-seconds))))
+  (with-output-to-file tmp-path (lambda () (display attach-content)))
+  (let* ((attach-result (api:attach-file admin-token comment-id tmp-path))
+         (att-alist (cadr attach-result))
+         (attachment-id (alist-ref 'id att-alist)))
+    (let ((r (do-request "GET" (string-append "/attachments/" attachment-id) #f admin-cookie)))
+      (test "attachment download returns 200" 200 (result-status r))
+      (test-assert "attachment content-disposition forces download"
+        (let ((cd (result-header r "Content-Disposition")))
+          (and cd (substring-index "attachment" cd))))
+      (test "attachment body round-trips to original content" attach-content (result-body r))))
+  (delete-file tmp-path))
+
+;; 8. Admin page rejects non-admin
+(define plain-cookie #f)
+(let* ((body (form-urlencode-pairs `(("username" . ,plain-username) ("password" . ,plain-password))))
+       (r (do-request "POST" "/login" body)))
+  (set! plain-cookie (result-cookie r)))
+
+(let ((r (do-request "GET" "/admin/users" #f plain-cookie)))
+  (test-assert "non-admin sees permission-denied on /admin/users"
+    (substring-index "do not have permission" (result-body r)))
+  (test-assert "non-admin does not see the admin roster"
+    (not (substring-index admin-username (result-body r)))))
+
+;; 9. Admin list-users / assign-role flow
+(let ((r (do-request "GET" "/admin/users" #f admin-cookie)))
+  (test-assert "admin sees the plain user in the roster"
+    (substring-index plain-username (result-body r))))
+
+(let* ((roles-path (string-append "/admin/users/" plain-username "/roles"))
+       (csrf (csrf-for roles-path admin-cookie))
+       (assign-path (string-append "/admin/users/" plain-username "/assign-role"))
+       (body (form-urlencode-pairs `(("role" . "admin") ("csrf_token" . ,csrf))))
+       (post-r (do-request "POST" assign-path body admin-cookie))
+       (get-r (do-request "GET" roles-path #f admin-cookie)))
+  ;; Search for the role rendered as its own <li>, not just any
+  ;; occurrence of "admin" -- the nav bar's /admin/users and
+  ;; /admin/roles links already contain that substring on every page,
+  ;; which would make a bare substring check pass unconditionally.
+  (test-assert "assigned admin role now appears for the plain user"
+    (substring-index "<li>admin</li>" (result-body get-r))))
+
+;; 10. Logout invalidates the bridge
+(let* ((logout-csrf (csrf-for "/issues" admin-cookie))
+       (body (form-urlencode-pairs `(("csrf_token" . ,logout-csrf))))
+       (post-r (do-request "POST" "/logout" body admin-cookie))
+       (get-r (do-request "GET" "/issues" #f admin-cookie)))
+  (test "logout redirects" 302 (result-status post-r))
+  (test "stale cookie after logout redirects to /login" 302 (result-status get-r))
+  (test "stale cookie after logout points at /login" "/login" (result-location get-r)))
+
+(test "server stops successfully" #t
+      (begin (stop-web-server) (not (web-server-running?))))
+
+(test-end "scrutiny-web")
+
+(teardown-test-db!)
+
+(test-exit)

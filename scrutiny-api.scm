@@ -57,6 +57,7 @@
          api:assign-role
          api:user-roles
          api:user-permissions
+         api:list-users
 
          ;; Project API
          api:list-projects
@@ -433,6 +434,16 @@
      (let ((perms (get-user-permissions (user-id usr))))
        `(permissions ,perms)))))
 
+(define (api:list-users token)
+  (with-api-error-handling
+   (require-session token "manage_users")
+   (let ((rows (list-users)))
+     `(users ,(map (lambda (row)
+                     `((id . ,(car row))
+                       (username . ,(cadr row))
+                       (email . ,(caddr row))))
+                   rows)))))
+
 
 ;;; ============================================================
 ;;; Project API
@@ -770,6 +781,7 @@
            ((assign-role)        (apply api:assign-role args))
            ((user-roles)         (apply api:user-roles args))
            ((user-permissions)   (apply api:user-permissions args))
+           ((list-users)         (apply api:list-users args))
            ;; Projects
            ((list-projects)          (apply api:list-projects args))
            ((my-projects)            (apply api:my-projects args))

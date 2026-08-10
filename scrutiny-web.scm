@@ -1,0 +1,643 @@
+;; scrutiny-web.scm
+;;
+;; Browser-based web UI for the Scrutiny issue tracker, built on the
+;; `awful' framework.  Routed through the `scrutiny-api' 
+;; s-expression API layer, the same convention `scrutiny-rest.scm' follows.
+;;
+;; Session bridging: scrutiny's own session is an opaque Bearer token,
+;; independent of HTTP.  Awful's session is cookie-based (via the
+;; `http-session' egg).  On login, scrutiny's token is stored inside
+;; awful's session value (`$session-set! 'token ...'); every protected
+;; page reads it back out via `require-web-session'.
+;;
+;; Copyright 2026 Ivan Raikov.
+
+(module scrutiny-web
+        (;; Server control
+         start-web-server
+         stop-web-server
+         web-server-running?
+
+         ;; Configuration parameters
+         web-server-port
+         web-server-debug
+         )
+
+(import scheme
+        (chicken base)
+        (chicken condition)
+        (chicken time)
+        (chicken format)
+        (chicken string)
+        (chicken random)
+        srfi-1
+        srfi-13
+        srfi-18
+        matchable
+        base64
+        spiffy
+        spiffy-cookies
+        http-session
+        awful
+        scrutiny-lib
+        scrutiny-api
+        auth-interface
+        session-interface
+        local-auth-provider
+        db-session-provider
+        project-management
+        label-management
+        issue-relations
+        advanced-search)
+
+
+;;; ============================================================
+;;; Configuration
+;;; ============================================================
+
+(define web-server-port (make-parameter 8081))
+(define web-server-debug (make-parameter #f))
+
+;; Server state
+(define *web-server-thread* #f)
+
+;; Session/cookie hardening: HttpOnly always; Secure is left off here
+;; because this module stands up plain HTTP (no TLS termination) --
+;; add secure: #t once this is deployed behind TLS.
+(enable-session #t)
+(session-cookie-setter
+ (lambda (sid) (set-cookie! (session-cookie-name) sid http-only: #t)))
+
+
+;;; ============================================================
+;;; Path matching (REST-style URLs via awful's procedure-path support)
+;;; ============================================================
+
+(define (path-segments path) (string-split path "/"))
+
+(define (issue-detail-matcher path)
+  (match (path-segments path)
+    (("issues" id) (list id))
+    (_ #f)))
+
+(define (issue-edit-matcher path)
+  (match (path-segments path)
+    (("issues" id "edit") (list id))
+    (_ #f)))
+
+(define (issue-delete-matcher path)
+  (match (path-segments path)
+    (("issues" id "delete") (list id))
+    (_ #f)))
+
+(define (issue-comments-matcher path)
+  (match (path-segments path)
+    (("issues" id "comments") (list id))
+    (_ #f)))
+
+(define (attachment-download-matcher path)
+  (match (path-segments path)
+    (("attachments" id) (list id))
+    (_ #f)))
+
+(define (admin-user-roles-matcher path)
+  (match (path-segments path)
+    (("admin" "users" username "roles") (list username))
+    (_ #f)))
+
+(define (admin-assign-role-matcher path)
+  (match (path-segments path)
+    (("admin" "users" username "assign-role") (list username))
+    (_ #f)))
+
+
+;;; ============================================================
+;;; Session / CSRF helpers
+;;; ============================================================
+
+(define (require-web-session thunk)
+  (let ((token ($session 'token)))
+    (if (not token)
+        (redirect-to "/login")
+        (thunk token))))
+
+(define (generate-csrf-token)
+  (string-append "csrf-" (number->string (current-seconds)) "-"
+                 (number->string (pseudo-random-integer 1000000000))))
+
+(define (require-web-session-post thunk)
+  (require-web-session
+   (lambda (token)
+     (let ((expected ($session 'csrf-token))
+           (submitted ($ 'csrf_token)))
+       (if (and expected submitted (string=? expected submitted))
+           (thunk token)
+           (render-error-page "invalid-request"))))))
+
+(define (render-error-page msg)
+  `(div (@ (class "error"))
+        ,(cond ((string=? msg "permission-denied")
+                "You do not have permission to perform this action.")
+               ((string=? msg "invalid-request")
+                "Invalid request.")
+               ((string-suffix? "not-found" msg)
+                "The requested item was not found.")
+               (else (string-append "Error: " msg)))))
+
+(define (dispatch-api-result result on-success)
+  (if (and (pair? result) (eq? (car result) 'error))
+      (let ((msg (cadr result)))
+        (if (string=? msg "invalid-session")
+            (begin ($session-set! 'token #f) (redirect-to "/login"))
+            (render-error-page msg)))
+      (on-success result)))
+
+
+;;; ============================================================
+;;; HTML rendering helpers
+;;; ============================================================
+
+(define (csrf-field)
+  `(input (@ (type "hidden") (name "csrf_token")
+             (value ,(or ($session 'csrf-token) "")))))
+
+(define (nav-bar)
+  `(div (@ (class "nav"))
+        (a (@ (href "/issues")) "Issues") " "
+        (a (@ (href "/issues/new")) "New Issue") " "
+        (a (@ (href "/admin/users")) "Admin") " "
+        (a (@ (href "/admin/roles")) "Roles") " "
+        (form (@ (action "/logout") (method "post") (style "display:inline"))
+              ,(csrf-field)
+              (input (@ (type "submit") (value "Logout"))))))
+
+(define status-options '("Open" "In Progress" "Resolved" "Closed"))
+(define priority-options '("Low" "Medium" "High" "Critical"))
+
+(define (select-options options selected)
+  (map (lambda (opt)
+         `(option (@ (value ,opt) ,@(if (equal? opt selected) '((selected "selected")) '()))
+                  ,opt))
+       options))
+
+(define (field-value fields key default)
+  (or (alist-ref key fields) default))
+
+(define (issue-fields-from-request)
+  `((title . ,(or ($ 'title) ""))
+    (status . ,(or ($ 'status) "Open"))
+    (priority . ,(or ($ 'priority) "Medium"))
+    (description . ,(or ($ 'description) ""))))
+
+(define (render-issue-form action title status priority description submit-label error-msg)
+  `(div
+    (h1 ,submit-label)
+    ,(nav-bar)
+    ,(if error-msg `(div (@ (class "error")) ,error-msg) '())
+    (form (@ (action ,action) (method "post"))
+          ,(csrf-field)
+          (div (label "Title: ") (input (@ (type "text") (name "title") (value ,title))))
+          (div (label "Status: ")
+               (select (@ (name "status")) ,@(select-options status-options status)))
+          (div (label "Priority: ")
+               (select (@ (name "priority")) ,@(select-options priority-options priority)))
+          (div (label "Description: ") (br)
+               (textarea (@ (name "description") (rows "6") (cols "60")) ,description))
+          (div (input (@ (type "submit") (value ,submit-label)))))))
+
+(define (render-issues-list issues)
+  `(div
+    ,(nav-bar)
+    (h1 "Issues")
+    ,(if (null? issues)
+         `(p "No issues yet.")
+         `(table (@ (border "1"))
+           (tr (th "ID") (th "Title") (th "Status") (th "Priority"))
+           ,@(map (lambda (isu)
+                    (let* ((id (alist-ref 'id isu))
+                           (fields (alist-ref 'fields isu)))
+                      `(tr (td (a (@ (href ,(string-append "/issues/" id))) ,id))
+                           (td ,(field-value fields 'title ""))
+                           (td ,(field-value fields 'status ""))
+                           (td ,(field-value fields 'priority "")))))
+                  issues)))))
+
+(define (render-comment token c)
+  (let* ((cid (alist-ref 'id c))
+         (author (alist-ref 'author c))
+         (body (alist-ref 'body c))
+         (replies (or (alist-ref 'replies c) '()))
+         (atts-result (api:comment-attachments token cid))
+         (atts (if (and (pair? atts-result) (eq? (car atts-result) 'attachments))
+                   (cadr atts-result)
+                   '())))
+    `(div (@ (class "comment") (style "margin-left:1em;border-left:1px solid #ccc;padding-left:0.5em"))
+          (p (b ,(or author "")))
+          (p ,(or body ""))
+          ,(if (null? atts)
+               '()
+               `(p "Attachments: "
+                   ,@(map (lambda (a)
+                            `(span
+                              (a (@ (href ,(string-append "/attachments/" (alist-ref 'id a))))
+                                 ,(alist-ref 'filename a))
+                              " "))
+                          atts)))
+          ,@(map (lambda (r) (render-comment token r)) replies))))
+
+(define (render-issue-detail token isu labels id)
+  (let* ((fields (alist-ref 'fields isu))
+         (title (field-value fields 'title ""))
+         (status (field-value fields 'status ""))
+         (priority (field-value fields 'priority ""))
+         (description (field-value fields 'description ""))
+         (comments (or (alist-ref 'comments isu) '())))
+    `(div
+      ,(nav-bar)
+      (h1 ,title)
+      (p "Status: " ,status " | Priority: " ,priority)
+      (p ,description)
+      (p ,@(map (lambda (l) `(span (@ (class "label")
+                                       (style "background:#eee;border:1px solid #999;padding:0 4px;margin-right:4px"))
+                                    ,(alist-ref 'name l)))
+                labels))
+      (p (a (@ (href ,(string-append "/issues/" id "/edit"))) "Edit") " "
+         (form (@ (action ,(string-append "/issues/" id "/delete")) (method "post")
+                  (style "display:inline"))
+               ,(csrf-field)
+               (input (@ (type "submit") (value "Delete")))))
+      (h2 "Comments")
+      ,@(map (lambda (c) (render-comment token c)) comments)
+      (h3 "Add comment")
+      (form (@ (action ,(string-append "/issues/" id "/comments")) (method "post"))
+            ,(csrf-field)
+            (textarea (@ (name "body") (rows "4") (cols "60")) "")
+            (div (input (@ (type "submit") (value "Add Comment"))))))))
+
+(define (render-login-page error-msg)
+  `(div (@ (class "login"))
+        (h1 "Scrutiny Login")
+        ,(if error-msg `(div (@ (class "error")) ,error-msg) '())
+        (form (@ (action "/login") (method "post"))
+              (div (label "Username: ") (input (@ (type "text") (name "username"))))
+              (div (label "Password: ") (input (@ (type "password") (name "password"))))
+              (div (input (@ (type "submit") (value "Login")))))))
+
+(define (render-users-table users)
+  `(div
+    ,(nav-bar)
+    (h1 "Users")
+    (p (a (@ (href "/admin/users/new")) "New User"))
+    (table (@ (border "1"))
+     (tr (th "Username") (th "Email") (th ""))
+     ,@(map (lambda (u)
+              (let ((username (alist-ref 'username u)))
+                `(tr (td ,username)
+                     (td ,(alist-ref 'email u))
+                     (td (a (@ (href ,(string-append "/admin/users/" username "/roles"))) "Roles")))))
+            users))))
+
+(define (render-new-user-form error-msg)
+  `(div
+    ,(nav-bar)
+    (h1 "New User")
+    ,(if error-msg `(div (@ (class "error")) ,error-msg) '())
+    (form (@ (action "/admin/users/new") (method "post"))
+          ,(csrf-field)
+          (div (label "Username: ") (input (@ (type "text") (name "username"))))
+          (div (label "Email: ") (input (@ (type "text") (name "email"))))
+          (div (label "Password: ") (input (@ (type "password") (name "password"))))
+          (div (input (@ (type "submit") (value "Create")))))))
+
+(define (render-user-roles username roles all-roles)
+  `(div
+    ,(nav-bar)
+    (h1 "Roles for " ,username)
+    (ul ,@(map (lambda (r) `(li ,r)) roles))
+    (form (@ (action ,(string-append "/admin/users/" username "/assign-role")) (method "post"))
+          ,(csrf-field)
+          (select (@ (name "role"))
+                  ,@(map (lambda (r) `(option (@ (value ,(cadr r))) ,(cadr r))) all-roles))
+          (input (@ (type "submit") (value "Assign Role"))))))
+
+(define (render-roles-permissions roles perms)
+  `(div
+    ,(nav-bar)
+    (h1 "Roles and Permissions")
+    (h2 "Roles")
+    (ul ,@(map (lambda (r) `(li ,(cadr r))) roles))
+    (h2 "Permissions")
+    (ul ,@(map (lambda (p) `(li ,(cadr p))) perms))))
+
+
+;;; ============================================================
+;;; Auth pages
+;;; ============================================================
+
+(define-page "/login"
+  (lambda () (render-login-page ($ 'error)))
+  title: "Login"
+  no-session: #t
+  method: '(GET))
+
+(define-page "/login"
+  (lambda ()
+    (let ((username ($ 'username))
+          (password ($ 'password)))
+      (let ((result (api:login (or username "") (or password "") 86400)))
+        (if (and (pair? result) (eq? (car result) 'session))
+            (let ((sess (cadr result)))
+              ($session-set! (list (cons 'token (alist-ref 'id sess))
+                                    (cons 'username (or username ""))
+                                    (cons 'csrf-token (generate-csrf-token))))
+              (redirect-to "/issues"))
+            (render-login-page "Invalid username or password.")))))
+  use-session: #t
+  method: '(POST))
+
+(define-page "/logout"
+  (lambda ()
+    (require-web-session-post
+     (lambda (token)
+       (api:logout token)
+       ;; session-destroy! removes the sid from http-session's store
+       ;; entirely; any $session-set!/session-set! on this sid after
+       ;; that point raises "Invalid session ID" (get-session-item's
+       ;; default error?  is #t), so this must be the last thing done
+       ;; with the session -- no separate ($session-set! 'token #f).
+       (session-destroy! (sid))
+       (redirect-to "/login"))))
+  use-session: #t
+  method: '(POST))
+
+
+;;; ============================================================
+;;; Issue pages
+;;; ============================================================
+
+(define-page "/issues"
+  (lambda ()
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:list-issues token)
+        (lambda (result) (render-issues-list (cadr result)))))))
+  title: "Issues"
+  use-session: #t
+  method: '(GET))
+
+(define-page "/issues/new"
+  (lambda ()
+    (require-web-session
+     (lambda (token)
+       (render-issue-form "/issues" "" "Open" "Medium" "" "Create Issue" #f))))
+  title: "New Issue"
+  use-session: #t
+  method: '(GET))
+
+(define-page "/issues"
+  (lambda ()
+    (require-web-session-post
+     (lambda (token)
+       (let ((title ($ 'title)))
+         (if (or (not title) (string-null? (string-trim-both title)))
+             (render-issue-form "/issues" (or title "") (or ($ 'status) "Open")
+                                 (or ($ 'priority) "Medium") (or ($ 'description) "")
+                                 "Create Issue" "Title is required.")
+             (dispatch-api-result
+              (api:create-issue token (issue-fields-from-request))
+              (lambda (result)
+                (redirect-to (string-append "/issues/" (alist-ref 'id (cadr result)))))))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page issue-detail-matcher
+  (lambda (id)
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:get-issue token id)
+        (lambda (issue-result)
+          (dispatch-api-result
+           (api:issue-labels token id)
+           (lambda (labels-result)
+             (render-issue-detail token (cadr issue-result) (cadr labels-result) id))))))))
+  use-session: #t
+  method: '(GET))
+
+(define-page issue-edit-matcher
+  (lambda (id)
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:get-issue token id)
+        (lambda (result)
+          (let* ((isu (cadr result))
+                 (fields (alist-ref 'fields isu)))
+            (render-issue-form (string-append "/issues/" id "/edit")
+                                (field-value fields 'title "")
+                                (field-value fields 'status "Open")
+                                (field-value fields 'priority "Medium")
+                                (field-value fields 'description "")
+                                "Update Issue" #f)))))))
+  use-session: #t
+  method: '(GET))
+
+(define-page issue-edit-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (let ((title ($ 'title)))
+         (if (or (not title) (string-null? (string-trim-both title)))
+             (render-issue-form (string-append "/issues/" id "/edit") (or title "")
+                                 (or ($ 'status) "Open") (or ($ 'priority) "Medium")
+                                 (or ($ 'description) "") "Update Issue" "Title is required.")
+             (dispatch-api-result
+              (api:update-issue token id (issue-fields-from-request))
+              (lambda (result) (redirect-to (string-append "/issues/" id)))))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page issue-delete-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result
+        (api:delete-issue token id)
+        (lambda (result) (redirect-to "/issues"))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page issue-comments-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (let ((body ($ 'body))
+             (username (or ($session 'username) "")))
+         (if (or (not body) (string-null? (string-trim-both body)))
+             (redirect-to (string-append "/issues/" id))
+             (dispatch-api-result
+              (api:comment-issue token id username body)
+              (lambda (result) (redirect-to (string-append "/issues/" id)))))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page attachment-download-matcher
+  (lambda (id)
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:get-attachment token id)
+        (lambda (result)
+          (let* ((alist (cadr result))
+                 (bytes (base64-decode (alist-ref 'data alist)))
+                 (ct (alist-ref 'content-type alist))
+                 (filename (alist-ref 'filename alist)))
+            (awful-response-headers
+             `((content-type ,ct)
+               (content-disposition ,(vector 'attachment (list (cons 'filename filename))))))
+            `(literal ,bytes)))))))
+  no-template: #t
+  use-session: #t
+  method: '(GET))
+
+
+;;; ============================================================
+;;; Admin pages
+;;; ============================================================
+
+(define-page "/admin/users"
+  (lambda ()
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:list-users token)
+        (lambda (result) (render-users-table (cadr result)))))))
+  title: "Admin: Users"
+  use-session: #t
+  method: '(GET))
+
+(define-page "/admin/users/new"
+  (lambda ()
+    (require-web-session
+     (lambda (token) (render-new-user-form #f))))
+  title: "New User"
+  use-session: #t
+  method: '(GET))
+
+(define-page "/admin/users/new"
+  (lambda ()
+    (require-web-session-post
+     (lambda (token)
+       (let ((username ($ 'username))
+             (email ($ 'email))
+             (password ($ 'password)))
+         (if (or (not username) (string-null? username)
+                 (not email) (string-null? email)
+                 (not password) (string-null? password))
+             (render-new-user-form "All fields are required.")
+             (dispatch-api-result
+              (api:register-admin token username email password)
+              (lambda (result) (redirect-to "/admin/users"))))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page admin-user-roles-matcher
+  (lambda (username)
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:user-roles token username)
+        (lambda (roles-result)
+          (dispatch-api-result
+           (api:list-roles token)
+           (lambda (all-roles-result)
+             (render-user-roles username (cadr roles-result) (cadr all-roles-result)))))))))
+  use-session: #t
+  method: '(GET))
+
+(define-page admin-assign-role-matcher
+  (lambda (username)
+    (require-web-session-post
+     (lambda (token)
+       (let ((role ($ 'role)))
+         (dispatch-api-result
+          (api:assign-role token username role)
+          (lambda (result) (redirect-to (string-append "/admin/users/" username "/roles"))))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page "/admin/roles"
+  (lambda ()
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:list-roles token)
+        (lambda (roles-result)
+          (dispatch-api-result
+           (api:list-permissions token)
+           (lambda (perms-result)
+             (render-roles-permissions (cadr roles-result) (cadr perms-result)))))))))
+  title: "Admin: Roles"
+  use-session: #t
+  method: '(GET))
+
+
+;;; ============================================================
+;;; Bootstrap and server lifecycle
+;;; ============================================================
+
+(define (init-auth)
+  (let ((auth-provider (create-local-auth-provider (get-db))))
+    (set-auth-provider! auth-provider)))
+
+(define (init-session)
+  (let ((session-provider (create-db-session-provider (get-db))))
+    (set-session-provider! session-provider)))
+
+(define (start-web-server #!key (port (web-server-port)) (debug (web-server-debug)))
+  "Start the Scrutiny web UI server on the specified port."
+  (web-server-port port)
+  (web-server-debug debug)
+
+  (ensure-db)
+  (init-auth)
+  (init-session)
+  (init-project-db (get-db))
+  (init-label-db (get-db))
+  (init-relation-db (get-db))
+  (init-search-db (get-db))
+
+  (when debug
+    (access-log (current-error-port)))
+
+  ;; Pages are already registered at module-load time via the
+  ;; top-level define-page forms above; awful-start (the only public,
+  ;; exported entry point for wiring dispatch. register-root-dir-handler
+  ;; itself is internal, not exported) registers the dispatcher and
+  ;; then blocks in accept-loop, exactly analogous to spiffy's
+  ;; start-server in scrutiny-rest.scm.
+  (set! *web-server-thread*
+    (thread-start!
+     (make-thread
+      (lambda () (awful-start (lambda () #t) port: port))
+      "web-server")))
+
+  (printf "Scrutiny Web UI server started on port ~A~%" port)
+  #t)
+
+(define (stop-web-server)
+  "Stop the Scrutiny web UI server."
+  (when *web-server-thread*
+    (thread-terminate! *web-server-thread*)
+    (set! *web-server-thread* #f)
+    (printf "Scrutiny Web UI server stopped~%"))
+  #t)
+
+(define (web-server-running?)
+  "Check if the web UI server is currently running."
+  (and *web-server-thread*
+       (thread? *web-server-thread*)
+       (not (memq (thread-state *web-server-thread*) '(dead terminated)))))
+
+)

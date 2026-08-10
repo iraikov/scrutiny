@@ -1371,4 +1371,20 @@
       (system "/home/igr/bin/chicken/bin/csi -s tests/test-rest-api.scm"))
 (test-end "scrutiny-rest (full endpoint suite)")
 
+
+;;; --------------------------------------------------------------------------
+;;; Web UI suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-web-ui.scm exercises the scrutiny-web module (login,
+;; issue CRUD, comments, attachment download, CSRF protection, admin
+;; pages) over real HTTP with cookie capture/replay. It runs as a
+;; subprocess for the same reason test-rest-api.scm does above: its own
+;; test-db-file/setup-test-db!/teardown-test-db!/do-request bindings
+;; would otherwise clobber the ones already defined in this file.
+(test-begin "scrutiny-web (full UI suite)")
+(test "tests/test-web-ui.scm passes" 0
+      (system "/home/igr/bin/chicken/bin/csi -s tests/test-web-ui.scm"))
+(test-end "scrutiny-web (full UI suite)")
+
 (test-exit)

@@ -8,6 +8,7 @@
          assign-role-to-user
          get-user-roles
          get-user-permissions
+         list-users
          )
         
         (import scheme
@@ -101,6 +102,12 @@
      JOIN permissions p ON rp.permission_id = p.id
      WHERE ur.user_id = ?"
    user-id))
+
+;; List all registered users
+(define (list-users)
+  (sqlite3:map-row
+   (lambda (id username email) (list id username email))
+   (get-db) "SELECT id, username, email FROM users"))
 
 
 ;; Validate a reset token

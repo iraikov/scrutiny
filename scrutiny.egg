@@ -12,7 +12,7 @@
                datatype crypt sha2 base64 pbkdf2
                sqlite3 sql-null json openssl
                spiffy intarweb uri-common
-               sxml-transforms awful
+               sxml-transforms awful http-session spiffy-cookies
                matchable
                )
 
@@ -62,6 +62,10 @@
                            "issue-relations"
                            "advanced-search"))
                (extension scrutiny-rest (csc-options "-O3" "-d1")
+                          (component-dependencies
+                           "scrutiny-api"
+                           "scrutiny-lib"))
+               (extension scrutiny-web (csc-options "-O3" "-d1")
                           (component-dependencies
                            "scrutiny-api"
                            "scrutiny-lib"))
