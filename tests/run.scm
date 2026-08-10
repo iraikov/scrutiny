@@ -1029,7 +1029,13 @@
     (test "returns session alist" #t
           (and (pair? result) (eq? (car result) 'session)))
     (test "session has id" #t
-          (string? (alist-ref 'id (cadr result))))))
+          (string? (alist-ref 'id (cadr result))))
+    ;; Regression test: api:login used to return a bare session->alist
+    ;; with no username key at all, so cmd-login in scrutiny-cli.scm
+    ;; always printed a blank "Logged in as: " -- api:login now
+    ;; appends username the same way api:session-status already does.
+    (test "session has username" "testuser"
+          (alist-ref 'username (cadr result)))))
 
 ;; -- Issue API (requires session) -------------------------------------------
 
@@ -1386,5 +1392,20 @@
 (test "tests/test-web-ui.scm passes" 0
       (system "/home/igr/bin/chicken/bin/csi -s tests/test-web-ui.scm"))
 (test-end "scrutiny-web (full UI suite)")
+
+
+;;; --------------------------------------------------------------------------
+;;; CLI regression suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-cli-fixes.scm drives the compiled `scrutiny` binary
+;; directly, since scrutiny-cli.scm is a (program ...), not an
+;; (extension ...), and so has no .import.scm to load like the other
+;; test files above do -- these bugs can only be caught by actually
+;; running the CLI as a subprocess with piped/redirected stdin.
+(test-begin "scrutiny-cli (fix regressions)")
+(test "tests/test-cli-fixes.scm passes" 0
+      (system "/home/igr/bin/chicken/bin/csi -s tests/test-cli-fixes.scm"))
+(test-end "scrutiny-cli (fix regressions)")
 
 (test-exit)

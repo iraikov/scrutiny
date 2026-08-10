@@ -476,12 +476,19 @@
                            (api:register username email password))))
           (if (api-error? result)
               (print-api-error result)
-              (begin
-                (when token
-                  (let ((user-data (api-data result)))
-                    (assign-role-to-user (alist-get 'id user-data) "admin")))
+              ;; api:register-admin already assigns "admin" itself when
+              ;; token is present; assign-role-to-user is idempotent
+              ;; (INSERT OR IGNORE), so calling it unconditionally here
+              ;; is harmless for that branch and is what actually grants
+              ;; the role on the bootstrap (token = #f, zero-users)
+              ;; branch, which otherwise falls through to plain
+              ;; api:register and would leave the new user with only
+              ;; the default "user" role despite the "Admin user
+              ;; created" confirmation message below.
+              (let ((user-data (api-data result)))
+                (assign-role-to-user (alist-get 'id user-data) "admin")
                 (printf "Admin user created: ~A\n"
-                        (alist-get 'username (api-data result))))))
+                        (alist-get 'username user-data)))))
         (printf "Permission denied: You must be an admin to create new admins\n"))))
 
 

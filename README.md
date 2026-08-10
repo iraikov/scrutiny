@@ -1,0 +1,151 @@
+# Scrutiny
+
+[![Chicken Scheme](https://img.shields.io/badge/Chicken-Scheme-orange.svg)](https://call-cc.org/)
+
+Scrutiny is an issue tracker written in [CHICKEN Scheme](https://www.call-cc.org/). It has a modular, interface-driven design and includes three interfaces:
+
+- a **command-line interface**,
+- a **JSON REST API**, and
+- a **browser-based web UI**,
+
+all three built on top of the same core library and s-expression API layer.
+
+## Features
+
+- Issues with comments (including threaded replies) and file attachments
+- Projects, labels, and issue-to-issue relations
+- Full-text and field-based advanced search
+- Role-based access control (RBAC): users, roles, and permissions
+- Token-based sessions with password reset support
+- A REST API and a cookie-authenticated web UI, both routed through the same `scrutiny-api` layer.
+
+## Requirements
+
+- [CHICKEN Scheme](https://www.call-cc.org/) 5.x
+- The following eggs (installed automatically by `chicken-install`, see [scrutiny.egg](scrutiny.egg)): `srfi-1 srfi-13 srfi-18 srfi-69 datatype crypt sha2 base64 pbkdf2 sqlite3 sql-null json openssl spiffy intarweb uri-common sxml-transforms awful http-session spiffy-cookies matchable`
+
+## Installation
+
+```bash
+git clone <this-repo>
+cd scrutiny
+chicken-install
+```
+
+This builds the core library, the REST and web UI extensions, and the `scrutiny` command-line program in the project directory.
+
+## Getting started: the CLI
+
+The CLI reads and writes an SQLite database file (`scrutiny.db` by default, in the current directory) and keeps your login session in `~/.scrutiny-session`.
+
+### Register and log in
+
+```bash
+scrutiny register
+```
+
+You'll be prompted for a username, email, and password. A freshly registered user gets the default `user` role, which can list, view, create, update, and comment on issues (see [Creating an administrator](#creating-an-administrator) below for admin-only actions like deleting issues or managing users).
+
+```bash
+scrutiny login
+```
+
+Enter your username and password. Run `scrutiny session` afterwards to confirm you're logged in and see when the session expires.
+
+### Create and work with issues
+
+```bash
+scrutiny create
+```
+
+Prompts for a title, a multi-line description (end with a line containing just `.`), and a priority. Prints the new issue's ID.
+
+```bash
+scrutiny list                           # table of all issues
+scrutiny view <issue-id>                # full detail, including comments
+scrutiny comment <issue-id> "some text" # add a comment (prompts for your name)
+scrutiny update <issue-id>              # edit an existing issue
+```
+
+### Other useful commands
+
+```bash
+scrutiny search 'status:open priority:high'   # advanced search query
+scrutiny logout
+```
+
+Run `scrutiny` with no arguments (or `scrutiny help`) for the full command list, including project, label, relation, and attachment management.
+
+## Getting started: the web interface
+
+The web UI (`scrutiny-web.scm`) is a library extension, not a standalone program, so it needs to be started it from a short Scheme script. Create a file, e.g. `start-web.scm`:
+
+```scheme
+(import scrutiny-lib scrutiny-web)
+(import (chicken base) srfi-18)
+
+(ensure-db "scrutiny.db")
+(start-web-server port: 8080)
+
+;; keep the process alive -- start-web-server runs the server in its
+;; own background thread and returns immediately
+(let loop () (thread-sleep! 3600) (loop))
+```
+
+Then run it and open your browser:
+
+```bash
+csi -s start-web.scm
+```
+
+```
+Scrutiny Web UI server started on port 8080
+```
+
+Visit `http://localhost:8080/login`, log in with a user you registered via the CLI (or via the API), and you can:
+
+- list, view, create, edit, delete, and comment on issues at `/issues`
+- download comment attachments
+- manage users and roles at `/admin/users` and `/admin/roles` (admin only)
+
+Log out from the nav bar, or `Ctrl-C` the process to stop the server.
+
+### Creating an administrator
+
+Both the CLI's admin commands and the web UI's `/admin/*` pages require the `manage_users` permission, which only the `admin` role has. To promote your first user to `admin`, run this once from `csi` in the project directory:
+
+```scheme
+(import scrutiny-lib auth-interface local-auth-provider session-interface db-session-provider)
+(ensure-db "scrutiny.db")
+(set-auth-provider! (create-local-auth-provider (get-db)))
+(let ((usr (get-user "your-username")))
+  (assign-role-to-user (user-id usr) "admin"))
+```
+
+After that, `your-username` can create other users, assign roles, and access every admin page and CLI admin command.
+
+## Running the tests
+
+```bash
+chicken-install                 # rebuild first, so installed .so files match the source
+csi tests/run.scm
+```
+
+This runs the full suite, including live-server groups for both the REST API and the web UI (each spins up its own server on a scratch database and tears it down afterward).
+
+## Architecture
+
+| Layer | File(s) | Role |
+|---|---|---|
+| Core library | `scrutiny-lib.scm` | Database, CRUD for issues/comments/attachments, auth/session wiring |
+| Auth | `auth-interface.scm`, `local-auth-provider.scm` | Provider-based authentication, password hashing, RBAC |
+| Sessions | `session-interface.scm`, `db-session-provider.scm` | Token-based session storage |
+| Extensions | `project-management.scm`, `label-management.scm`, `issue-relations.scm`, `advanced-search.scm` | Projects, labels, relations, search |
+| API layer | `scrutiny-api.scm` | The single s-expression interface every front end is built on |
+| Front ends | `scrutiny-cli.scm`, `scrutiny-rest.scm`, `scrutiny-web.scm` | CLI, JSON REST API, and browser UI |
+
+Auth and session storage are pluggable via the provider pattern (`auth-provider`, `session-provider` records). `local-auth-provider`/`db-session-provider` are the SQLite-backed default implementations.
+
+## License
+
+GPL-3

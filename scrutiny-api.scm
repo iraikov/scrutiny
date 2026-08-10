@@ -329,7 +329,9 @@
   (with-api-error-handling
    (let ((sess (login-user username password ttl)))
      (if sess
-         `(session ,(session->alist sess))
+         (let ((usr (get-user (session-user-id sess))))
+           `(session ,(append (session->alist sess)
+                              `((username . ,(if usr (user-username usr) "unknown"))))))
          '(error "invalid-credentials")))))
 
 (define (api:logout token)
