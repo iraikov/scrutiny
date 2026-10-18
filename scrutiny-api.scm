@@ -350,14 +350,22 @@
                               `((username . ,(if usr (user-username usr) "unknown"))))))
          '(error "invalid-session")))))
 
-(define (api:request-reset username-or-email)
+;; client-address, when given, is the network address of the requester.
+;; Requests from one address are limited to reset-attempt-limit per
+;; reset-attempt-window; every request counts, found user or not, so the
+;; limit also slows down probing for user names.
+(define (api:request-reset username-or-email #!optional client-address)
   (with-api-error-handling
-   (let-values (((tok usr) ((auth-provider-request-password-reset
-                             (current-auth-provider))
-                            username-or-email)))
-     (if tok
-         `(reset-token ,tok ,(user->alist usr))
-         '(error "user-not-found")))))
+   (if (and client-address (not (check-rate-limit client-address)))
+       '(error "too-many-requests")
+       (begin
+         (when client-address (record-reset-attempt! client-address))
+         (let-values (((tok usr) ((auth-provider-request-password-reset
+                                   (current-auth-provider))
+                                  username-or-email)))
+           (if tok
+               `(reset-token ,tok ,(user->alist usr))
+               '(error "user-not-found")))))))
 
 (define (api:reset-password reset-token new-password)
   (with-api-error-handling

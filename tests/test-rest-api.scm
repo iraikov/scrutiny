@@ -693,6 +693,20 @@
     (test "returns CORS headers" #t
           (string? (cdr result)))))
 
+(test-group "POST /auth/reset-request rate limit"
+  (define (reset-request)
+    (car (http-request 'POST
+                       (format "~A/api/v1/auth/reset-request" test-base-url)
+                       (json-write->string '((username . "no-such-user"))))))
+  ;; Sent one after another, in order (list-tabulate makes no promise
+  ;; about the order of its calls).
+  (let ((statuses (let loop ((n 6) (acc '()))
+                    (if (zero? n) (reverse acc) (loop (- n 1) (cons (reset-request) acc))))))
+    (test "the first five requests from one address are answered" '(404 404 404 404 404)
+          (take statuses 5))
+    (test "the sixth within the hour is refused with 429" 429
+          (list-ref statuses 5))))
+
 (test-end "scrutiny-rest")
 
 ;; Cleanup

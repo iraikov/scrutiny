@@ -9,6 +9,10 @@
          get-user-roles
          get-user-permissions
          list-users
+         reset-attempt-limit
+         reset-attempt-window
+         check-rate-limit
+         record-reset-attempt!
          )
         
         (import scheme
@@ -130,14 +134,29 @@
       WHERE expires <= ? OR consumed = 1"
                      now)))
 
+;; Password reset requests allowed per client address within the window
+;; (in seconds).
+(define reset-attempt-limit 5)
+(define reset-attempt-window 3600)
+
+;; True when ip-address has made fewer than reset-attempt-limit reset
+;; requests within the last reset-attempt-window seconds.
 (define (check-rate-limit ip-address)
-  (let* ((now (current-seconds))
-         (hour-ago (- now 3600))
-         (attempts (sqlite3:safe-first-row (get-db) "
-                   SELECT COUNT(*) FROM reset_attempts 
+  (let ((attempts (sqlite3:first-result (get-db) "
+                   SELECT COUNT(*) FROM reset_attempts
                    WHERE ip_address = ? AND attempt_time > ?"
-                   ip-address hour-ago)))
-    (< attempts 5)))  ;; Allow 5 attempts per hour
+                   ip-address (- (current-seconds) reset-attempt-window))))
+    (< attempts reset-attempt-limit)))
+
+;; Record a reset request from ip-address, dropping attempts that have
+;; fallen out of the window.
+(define (record-reset-attempt! ip-address)
+  (let ((now (current-seconds)))
+    (sqlite3:execute (get-db) "DELETE FROM reset_attempts WHERE attempt_time <= ?"
+                     (- now reset-attempt-window))
+    (sqlite3:execute (get-db) "
+      INSERT INTO reset_attempts (ip_address, attempt_time) VALUES (?, ?)"
+                     ip-address now)))
 
 ;; Create a local auth provider that uses the database
 (define (create-local-auth-provider db)

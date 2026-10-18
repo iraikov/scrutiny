@@ -1,0 +1,6 @@
+# Committed migrations and their SHA-384 checksums.  Never edit a line:
+# add a new migration and append its line (tests/test-migrations.scm
+# prints the line to append).
+0001 baseline aac198a3583a688968ff16b95316f6d41ade8d539a3dc92a99c5185ba54cb825f2a4ac3be26fb1a94d9574ab34180e0b
+0002 project repository and attachments c45d9fe0279f7dd279ce02f0c0655f395bcf2eda16e986f2578f99ad0a86b83293969e89555185842b3e205362eaf6d0
+0003 reset attempts 0acba45428b3e9d7e5b9ecb91b580b58aa4342c2152bb1c79f0cc69502d8c61c07dc250aed31a3576da38853159be778

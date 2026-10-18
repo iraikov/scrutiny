@@ -23,7 +23,8 @@
  (components (extension schema-migrations (csc-options "-O3" "-d1")
                         (source-dependencies
                          "migrations/0001_baseline.sql"
-                         "migrations/0002_project_repository_and_attachments.sql"))
+                         "migrations/0002_project_repository_and_attachments.sql"
+                         "migrations/0003_reset_attempts.sql"))
              (extension scrutiny-lib (csc-options "-O3" "-d1")
                         (component-dependencies
                          "schema-migrations"

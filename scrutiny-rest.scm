@@ -45,6 +45,7 @@
         (chicken pathname)
         (chicken io)
         (chicken port)
+        (only (chicken tcp) tcp-listen tcp-close)
         srfi-1
         srfi-13
         srfi-18
@@ -74,6 +75,9 @@
 ;; Server state
 (define *rest-server-thread* #f)
 (define *rest-server-running* #f)
+;; The server's TCP listener, kept so that stop-rest-server can close it;
+;; terminating the server thread alone leaves the port bound.
+(define *rest-listener* #f)
 
 
 ;;; ============================================================
@@ -304,6 +308,7 @@
         ;; the generic 400 below.
         (let ((status (cond ((string=? (cadr result) "invalid-session") 401)
                             ((string=? (cadr result) "permission-denied") 403)
+                            ((string=? (cadr result) "too-many-requests") 429)
                             ((string-suffix? "not-found" (cadr result)) 404)
                             (else 400))))
           (json-response json-data status))
@@ -343,7 +348,7 @@
      (let ((target (or (alist-ref 'username body)
                        (alist-ref 'email body))))
        (if target
-           (api-result->response (api:request-reset target))
+           (api-result->response (api:request-reset target (remote-address)))
            (error-response "Missing required field: username or email" 400))))
 
     (`(POST ("auth" "reset-password"))
@@ -804,7 +809,11 @@
      (make-thread
       (lambda ()
         (set! *rest-server-running* #t)
-        (start-server port: port))
+        (start-server port: port
+                      listen: (lambda (port backlog address)
+                                (let ((l (tcp-listen port backlog address)))
+                                  (set! *rest-listener* l)
+                                  l))))
       "rest-server")))
 
   (printf "Scrutiny REST API server started on port ~A~%" port)
@@ -815,6 +824,9 @@
   (when *rest-server-thread*
     (thread-terminate! *rest-server-thread*)
     (set! *rest-server-thread* #f)
+    (when *rest-listener*
+      (tcp-close *rest-listener*)
+      (set! *rest-listener* #f))
     (set! *rest-server-running* #f)
     (printf "Scrutiny REST API server stopped~%"))
   #t)

@@ -90,7 +90,7 @@
 ;; changes existing rows, add an upgrade fixture and a test for it below,
 ;; then raise the number.
 (test-assert "latest migration has been checked for an upgrade fixture"
-             (= latest-version 2))
+             (= latest-version 3))
 
 (test-end "migrations are append-only")
 
@@ -140,8 +140,13 @@
 (let-values (((db file) (fixture-db "unversioned_0002.sql")))
   (test "a database from just before versioning is adopted at its version"
         latest-version (migrate-db! db db-file: file))
-  (test "nothing is rerun on it" 0
-        (scalar db "SELECT sum(execution_time) FROM _scrutiny_migrations"))
+  (test "the migrations up to its version are recorded, not rerun" 0
+        (scalar db "SELECT sum(execution_time) FROM _scrutiny_migrations
+                    WHERE version <= 2"))
+  (test-assert "later migrations are applied to it"
+               (member "reset_attempts"
+                       (sqlite3:map-row (lambda (n) n) db
+                                        "SELECT name FROM sqlite_master WHERE type = 'table'")))
   (test "its rows are kept" "Alpha" (scalar db "SELECT name FROM projects WHERE id = 'p1'")))
 
 (test-end "pre-versioning databases")
