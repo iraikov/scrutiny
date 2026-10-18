@@ -124,6 +124,19 @@ Both the CLI's admin commands and the web UI's `/admin/*` pages require the `man
 
 After that, `your-username` can create other users, assign roles, and access every admin page and CLI admin command.
 
+## Database versions and upgrades
+
+The database schema is versioned. Its definition lives in the numbered SQL files in `migrations/`, and every Scrutiny program upgrades an older database when it opens it, after writing a backup copy next to it. A database that is newer than the installed Scrutiny, or that does not match any known version, is refused rather than changed.
+
+```bash
+scrutiny db-status [file]       # schema version and pending migrations
+scrutiny db-migrate [file]      # back up, upgrade, and exit
+scrutiny db-backup [file]       # write a backup copy now
+scrutiny db-verify [file]       # compare the schema with its recorded version
+```
+
+See [docs/SCHEMA.md](docs/SCHEMA.md) for how versioning works and the rules for changing the schema.
+
 ## Running the tests
 
 ```bash
@@ -137,6 +150,7 @@ This runs the full suite, including live-server groups for both the REST API and
 
 | Layer | File(s) | Role |
 |---|---|---|
+| Schema | `schema-migrations.scm`, `migrations/*.sql` | Versioned schema, migration runner, backups |
 | Core library | `scrutiny-lib.scm` | Database, CRUD for issues/comments/attachments, auth/session wiring |
 | Auth | `auth-interface.scm`, `local-auth-provider.scm` | Provider-based authentication, password hashing, RBAC |
 | Sessions | `session-interface.scm`, `db-session-provider.scm` | Token-based session storage |
@@ -148,4 +162,4 @@ Auth and session storage are pluggable via the provider pattern (`auth-provider`
 
 ## License
 
-GPL-3
+AGPL-3

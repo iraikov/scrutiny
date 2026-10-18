@@ -88,6 +88,7 @@
         base64
         sql-null
         (prefix sqlite3 sqlite3:)
+        (only schema-migrations migrate-db!)
         auth-interface
         session-interface
         )
@@ -291,41 +292,14 @@
 (define *db-file* (make-parameter "scrutiny.db"))
 (define *db* (make-parameter #f))
 
+;; Open db-file and bring its schema up to the latest migration (see
+;; schema-migrations.scm and docs/SCHEMA.md).
 (define (init-db db-file)
   (let ((db (sqlite3:open-database db-file)))
-    (sqlite3:execute db "
-      CREATE TABLE IF NOT EXISTS issues (
-        id TEXT PRIMARY KEY,
-        timestamp INTEGER,
-        fields TEXT
-      );")
-    (sqlite3:execute db "
-      CREATE TABLE IF NOT EXISTS comments (
-        id TEXT PRIMARY KEY,
-        issue_id TEXT,
-        parent_id TEXT NULL,
-        author TEXT,
-        timestamp INTEGER,
-        body TEXT,
-        attachments TEXT,
-        FOREIGN KEY(issue_id) REFERENCES issues(id),
-        FOREIGN KEY(parent_id) REFERENCES comments(id)
-      );")
-    (sqlite3:execute db "
-      CREATE TABLE IF NOT EXISTS attachments (
-        id TEXT PRIMARY KEY,
-        comment_id TEXT NOT NULL,
-        filename TEXT NOT NULL,
-        content_type TEXT,
-        data TEXT NOT NULL,
-        created_at INTEGER DEFAULT (strftime('%s', 'now')),
-        FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE
-      );")
-    
-    ;; Create index for faster lookups by comment
-    (sqlite3:execute db "
-      CREATE INDEX IF NOT EXISTS idx_attachments_comment_id
-      ON attachments(comment_id);")
+    (migrate-db! db db-file: db-file
+                 report: (lambda (msg)
+                           (display msg (current-error-port))
+                           (newline (current-error-port))))
     db))
 
 (define (get-db)

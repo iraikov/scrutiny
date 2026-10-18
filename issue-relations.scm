@@ -90,24 +90,9 @@
 
 ;;; Database schema
 
+;; The schema is created and upgraded by the migrations in migrations/
+;; (see schema-migrations.scm); this is kept for existing callers.
 (define (init-relation-db db)
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS issue_relations (
-      id                TEXT PRIMARY KEY,
-      source_id         TEXT NOT NULL,
-      target_id         TEXT NOT NULL,
-      type              TEXT NOT NULL,
-      created_timestamp INTEGER NOT NULL
-    );")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_issue_relations_source
-    ON issue_relations (source_id);")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_issue_relations_target
-    ON issue_relations (target_id);")
-
   db)
 
 

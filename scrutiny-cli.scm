@@ -15,6 +15,7 @@
 
 (import scheme 
         (chicken base)
+        (chicken condition)
         (chicken file)
         (chicken format)
         (chicken process-context)
@@ -37,7 +38,8 @@
          label-management
          issue-relations
          advanced-search
-         scrutiny-api)
+         scrutiny-api
+         schema-migrations)
 
 (define (prompt text)
   (printf "~A: " text)
@@ -1346,6 +1348,11 @@
   (printf "  download-attachment   Download an attachment to a file\n")
   (printf "  comment-attachments   List attachments for a comment\n")
   (printf "  delete-attachment <id> Delete an attachment\n")
+  (printf "\nDatabase commands (file defaults to scrutiny.db):\n")
+  (printf "  db-status [file]      Show the schema version and pending migrations\n")
+  (printf "  db-migrate [file]     Back up if needed, apply pending migrations, exit\n")
+  (printf "  db-backup [file]      Write a backup copy of the database\n")
+  (printf "  db-verify [file]      Compare the schema with its recorded version\n")
   (printf "\nGeneral commands:\n")
   (printf "  help                  Show this help message\n"))
 
@@ -1359,11 +1366,72 @@
   (let ((session-provider (create-db-session-provider (get-db))))
     (set-session-provider! session-provider)))
 
+;;; Database commands
+;;
+;; These open the database file themselves, before the usual startup
+;; migrates it, so that its state can be inspected first.
+
+(define (migration-error-message e)
+  ((condition-property-accessor 'exn 'message) e))
+
+;; Run thunk; on a schema migration error print its message and exit 1.
+(define (exit-on-migration-error thunk)
+  (condition-case (thunk)
+    (e (schema-migration)
+       (printf "Error: ~a\n" (migration-error-message e))
+       (exit 1))))
+
+(define (cmd-db command args)
+  (let* ((file (if (null? args) (*db-file*) (car args)))
+         (open (lambda ()
+                 (unless (or (string=? command "db-migrate") (file-exists? file))
+                   (printf "Error: no database at ~a\n" file)
+                   (exit 1))
+                 (sqlite3:open-database file))))
+    (cond
+     ((string=? command "db-status")
+      (let ((db (open)))
+        (printf "Database: ~a\n" file)
+        (printf "Schema:   ~a\n" (schema-status->string (database-status db)))
+        (printf "Latest:   ~a\n" latest-version)))
+     ((string=? command "db-migrate")
+      (let ((db (open)))
+        (exit-on-migration-error
+         (lambda ()
+           (let ((v (migrate-db! db db-file: file
+                                 report: (lambda (msg) (printf "~a\n" msg)))))
+             (printf "database ~a migrated to version ~a\n" file v))))))
+     ((string=? command "db-backup")
+      (let ((db (open)))
+        (printf "backup written to ~a\n" (backup-db! db file))))
+     ((string=? command "db-verify")
+      (let* ((db (open))
+             (st (database-status db)))
+        (if (status-legacy? st)
+            (begin
+              (printf "Error: ~a; run db-migrate to adopt it\n"
+                      (schema-status->string st))
+              (exit 1))
+            (let ((diff (verify-schema db)))
+              (if (null? diff)
+                  (printf "schema matches version ~a\n" (applied-version db))
+                  (begin
+                    (printf "schema differs from version ~a:\n" (applied-version db))
+                    (for-each (lambda (d) (printf "  ~a\n" d)) diff)
+                    (exit 1))))))))))
+
+(define db-commands '("db-status" "db-migrate" "db-backup" "db-verify"))
+
 ;;; Main function
 
 (define (main args)
+  (if (and (pair? args) (member (car args) db-commands))
+      (cmd-db (car args) (cdr args))
+      (run-command args)))
 
-  (ensure-db)
+(define (run-command args)
+
+  (exit-on-migration-error ensure-db)
 
   (init-auth)
   (init-session)

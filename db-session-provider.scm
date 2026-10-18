@@ -34,17 +34,8 @@
 ;; Create a database-backed session provider
 (define (create-db-session-provider db #!key (default-ttl (* 60 60 24)))
   
-  ;; Set up the sessions table if it doesn't exist
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      created INTEGER NOT NULL,
-      expires INTEGER NOT NULL,
-      data TEXT,
-      FOREIGN KEY(user_id) REFERENCES users(id)
-    );")
-  
+  ;; The sessions table is created by the migrations in migrations/.
+
   ;; Create a new session for a user
   (define (create-session user-id #!optional (ttl default-ttl) (data '()))
     (let* ((token (generate-token))

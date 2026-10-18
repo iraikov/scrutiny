@@ -248,10 +248,9 @@
 
 ;;; Search operations
 
-;; Initialize search database (adds indices for performance)
+;; The schema is created and upgraded by the migrations in migrations/
+;; (see schema-migrations.scm); this is kept for existing callers.
 (define (init-search-db db)
-  ;; Add index on timestamp for efficient sorting
-  (sqlite3:execute db "CREATE INDEX IF NOT EXISTS idx_issues_timestamp ON issues (timestamp);")
   db)
 
 ;; Search by parsed criteria

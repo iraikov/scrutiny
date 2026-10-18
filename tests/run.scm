@@ -1395,6 +1395,20 @@
 
 
 ;;; --------------------------------------------------------------------------
+;;; Schema migration suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-migrations.scm checks that committed migrations are
+;; append-only and that fresh, pre-versioning, newer, edited and dirty
+;; databases are migrated or refused as they should be. It opens its own
+;; scratch databases, so it runs as a subprocess like the suites above.
+(test-begin "schema-migrations (versioning suite)")
+(test "tests/test-migrations.scm passes" 0
+      (system "/home/igr/bin/chicken/bin/csi -s tests/test-migrations.scm"))
+(test-end "schema-migrations (versioning suite)")
+
+
+;;; --------------------------------------------------------------------------
 ;;; CLI regression suite (separate process)
 ;;; --------------------------------------------------------------------------
 

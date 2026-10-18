@@ -84,45 +84,9 @@
 
 ;;; Database schema
 
+;; The schema is created and upgraded by the migrations in migrations/
+;; (see schema-migrations.scm); this is kept for existing callers.
 (define (init-project-db db)
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS projects (
-      id                     TEXT PRIMARY KEY,
-      name                   TEXT UNIQUE,
-      description            TEXT,
-      owner_id               TEXT,
-      created_timestamp      INTEGER,
-      repository_uri         TEXT,
-      repository_type        TEXT,
-      repository_credentials TEXT,
-      encryption_key         TEXT
-    );")
-
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS project_members (
-      project_id TEXT,
-      user_id    TEXT,
-      role       TEXT,
-      PRIMARY KEY (project_id, user_id)
-    );")
-
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS project_issues (
-      project_id      TEXT,
-      issue_id        TEXT,
-      added_timestamp INTEGER,
-      PRIMARY KEY (project_id, issue_id)
-    );")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_project_issues_project
-    ON project_issues (project_id);")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_project_issues_issue
-    ON project_issues (issue_id);")
-
-  (init-credential-db db)
   db)
 
 

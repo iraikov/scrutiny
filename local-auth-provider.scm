@@ -144,62 +144,8 @@
 
   (*db* db)
   
-  ;; Set up the users table if it doesn't exist
-  (sqlite3:execute (get-db) "
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT UNIQUE,
-      email TEXT UNIQUE,
-      password_hash TEXT,
-      metadata TEXT
-    );")
-    
-  ;; Set up role-based permission tables
-  (sqlite3:execute (get-db) "
-    CREATE TABLE IF NOT EXISTS roles (
-      id TEXT PRIMARY KEY,
-      name TEXT UNIQUE,
-      description TEXT
-    );")
+  ;; Its tables are created by the migrations in migrations/.
 
-  (sqlite3:execute (get-db) "
-    CREATE TABLE IF NOT EXISTS permissions (
-      id TEXT PRIMARY KEY,
-      name TEXT UNIQUE,
-      description TEXT
-    );")
-
-  (sqlite3:execute (get-db) "
-    CREATE TABLE IF NOT EXISTS role_permissions (
-      role_id TEXT,
-      permission_id TEXT,
-      PRIMARY KEY (role_id, permission_id),
-      FOREIGN KEY(role_id) REFERENCES roles(id),
-      FOREIGN KEY(permission_id) REFERENCES permissions(id)
-    );")
-
-  (sqlite3:execute (get-db) "
-    CREATE TABLE IF NOT EXISTS user_roles (
-      user_id TEXT,
-      role_id TEXT,
-      PRIMARY KEY (user_id, role_id),
-      FOREIGN KEY(user_id) REFERENCES users(id),
-      FOREIGN KEY(role_id) REFERENCES roles(id)
-    );")
-  
-
-  ;; Create password reset tokens table
-  (sqlite3:execute db "
-  CREATE TABLE IF NOT EXISTS password_reset_tokens (
-    user_id TEXT NOT NULL,
-    token TEXT NOT NULL,
-    created INTEGER NOT NULL,
-    expires INTEGER NOT NULL,
-    consumed BOOLEAN DEFAULT 0,
-    PRIMARY KEY (token),
-    FOREIGN KEY(user_id) REFERENCES users(id)
-  );")
-  
   ;; Initialize default roles and permissions
   (define (init-default-roles-and-permissions)
     ;; Create default roles if they don't exist

@@ -249,9 +249,9 @@
 (define (api:get-issue token id)
   (with-api-error-handling
    (require-session token "view_issue")
-   (let ((isu (get-issue id)))
-     (if isu
-         `(issue ,(issue->alist isu))
+   (let ((issue (get-issue id)))
+     (if issue
+         `(issue ,(issue->alist issue))
          '(error "issue-not-found")))))
 
 (define (api:create-issue token fields-alist)
@@ -259,36 +259,36 @@
    (require-session token "create_issue")
    (let* ((id (generate-id))
           (ts (current-seconds))
-          (isu (make-issue id ts fields-alist '())))
-     (save-issue isu)
-     `(issue ,(issue->alist isu)))))
+          (issue (make-issue id ts fields-alist '())))
+     (save-issue issue)
+     `(issue ,(issue->alist issue)))))
 
 (define (api:update-issue token id fields-alist)
   (with-api-error-handling
    (require-session token "update_issue")
-   (let ((isu (get-issue id)))
-     (unless isu
+   (let ((issue (get-issue id)))
+     (unless issue
        (error "issue-not-found"))
      (let ((updated (make-issue id
-                                (issue-timestamp isu)
+                                (issue-timestamp issue)
                                 fields-alist
-                                (issue-comments isu))))
+                                (issue-comments issue))))
        (save-issue updated)
        `(issue ,(issue->alist updated))))))
 
 (define (api:comment-issue token id author body)
   (with-api-error-handling
    (require-session token "comment_issue")
-   (let ((isu (get-issue id)))
-     (unless isu
+   (let ((issue (get-issue id)))
+     (unless issue
        (error "issue-not-found"))
      (let* ((cid (generate-id))
             (ts (current-seconds))
             (c (make-comment cid author ts body '() '()))
-            (updated-comments (append (issue-comments isu) (list c)))
+            (updated-comments (append (issue-comments issue) (list c)))
             (updated (make-issue id
-                                 (issue-timestamp isu)
-                                 (issue-fields isu)
+                                 (issue-timestamp issue)
+                                 (issue-fields issue)
                                  updated-comments)))
        (save-issue updated)
        `(ok ,cid)))))
@@ -296,8 +296,8 @@
 (define (api:delete-issue token id)
   (with-api-error-handling
    (require-session token "delete_issue")
-   (let ((isu (get-issue id)))
-     (unless isu
+   (let ((issue (get-issue id)))
+     (unless issue
        (error "issue-not-found"))
      (delete-issue id)
      '(ok "deleted"))))
@@ -476,8 +476,8 @@
             (all-issues (list-issues)))
        (require-session token "list_issues")
        (let ((my-issues
-              (filter (lambda (isu)
-                        (let ((pid (alist-ref 'project-id (issue-fields isu))))
+              (filter (lambda (issue)
+                        (let ((pid (alist-ref 'project-id (issue-fields issue))))
                           (and pid (member pid project-ids))))
                       all-issues)))
          `(issues ,(map issue->alist my-issues)))))))
@@ -516,9 +516,9 @@
 (define (api:assign-issue-to-project token issue-id project-id)
   (with-api-error-handling
    (require-session token "update_issue")
-   (let ((isu (get-issue issue-id))
+   (let ((issue (get-issue issue-id))
          (proj (get-project project-id)))
-     (unless isu
+     (unless issue
        (error "issue-not-found"))
      (unless proj
        (error "project-not-found"))
@@ -528,9 +528,9 @@
 (define (api:unassign-issue-from-project token issue-id project-id)
   (with-api-error-handling
    (require-session token "update_issue")
-   (let ((isu (get-issue issue-id))
+   (let ((issue (get-issue issue-id))
          (proj (get-project project-id)))
-     (unless isu
+     (unless issue
        (error "issue-not-found"))
      (unless proj
        (error "project-not-found"))
@@ -549,8 +549,8 @@
 (define (api:list-issue-projects token issue-id)
   (with-api-error-handling
    (require-session token "view_issue")
-   (let ((isu (get-issue issue-id)))
-     (unless isu
+   (let ((issue (get-issue issue-id)))
+     (unless issue
        (error "issue-not-found"))
      (let ((projects (get-issue-projects issue-id)))
        `(projects ,(map project->alist projects))))))
@@ -620,9 +620,9 @@
 (define (api:label-issue token issue-id label-id)
   (with-api-error-handling
    (require-session token "update_issue")
-   (let ((isu (get-issue issue-id))
+   (let ((issue (get-issue issue-id))
          (lbl (get-label label-id)))
-     (unless isu
+     (unless issue
        (error "issue-not-found"))
      (unless lbl
        (error "label-not-found"))
@@ -632,9 +632,9 @@
 (define (api:unlabel-issue token issue-id label-id)
   (with-api-error-handling
    (require-session token "update_issue")
-   (let ((isu (get-issue issue-id))
+   (let ((issue (get-issue issue-id))
          (lbl (get-label label-id)))
-     (unless isu
+     (unless issue
        (error "issue-not-found"))
      (unless lbl
        (error "label-not-found"))
@@ -644,8 +644,8 @@
 (define (api:issue-labels token issue-id)
   (with-api-error-handling
    (require-session token "view_issue")
-   (let ((isu (get-issue issue-id)))
-     (unless isu
+   (let ((issue (get-issue issue-id)))
+     (unless issue
        (error "issue-not-found"))
      (let ((labels (get-issue-labels issue-id)))
        `(labels ,(map label->alist labels))))))
@@ -686,8 +686,8 @@
 (define (api:issue-relations token issue-id)
   (with-api-error-handling
    (require-session token "view_issue")
-   (let ((isu (get-issue issue-id)))
-     (unless isu
+   (let ((issue (get-issue issue-id)))
+     (unless issue
        (error "issue-not-found"))
      (let ((rels (get-issue-relations issue-id)))
        `(relations ,(map issue-relation->alist rels))))))

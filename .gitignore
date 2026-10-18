@@ -1,0 +1,15 @@
+*~
+*.ss~
+*.ss#*
+.#*.ss
+
+*.scm~
+*.scm#*
+.#*.scm
+
+*.so
+*.o
+*.import.scm
+*.link
+*.build.sh
+*.install.sh

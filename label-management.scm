@@ -48,32 +48,9 @@
 
 ;;; Database schema
 
+;; The schema is created and upgraded by the migrations in migrations/
+;; (see schema-migrations.scm); this is kept for existing callers.
 (define (init-label-db db)
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS labels (
-      id         TEXT PRIMARY KEY,
-      name       TEXT NOT NULL,
-      color      TEXT NOT NULL DEFAULT '#808080',
-      project_id TEXT NOT NULL DEFAULT '',
-      UNIQUE (name, project_id)
-    );")
-
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS issue_labels (
-      issue_id TEXT NOT NULL,
-      label_id TEXT NOT NULL,
-      PRIMARY KEY (issue_id, label_id),
-      FOREIGN KEY(label_id) REFERENCES labels(id)
-    );")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_issue_labels_issue
-    ON issue_labels (issue_id);")
-
-  (sqlite3:execute db "
-    CREATE INDEX IF NOT EXISTS idx_issue_labels_label
-    ON issue_labels (label_id);")
-
   db)
 
 

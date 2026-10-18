@@ -64,30 +64,10 @@
 
 ;;; Database schema
 
+;; The schema is created and upgraded by the migrations in migrations/
+;; (see schema-migrations.scm); this is kept for existing callers.
 (define (init-credential-db db)
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS credential_salts (
-      key_id            TEXT PRIMARY KEY,
-      salt              TEXT NOT NULL,
-      created_timestamp INTEGER NOT NULL
-    );")
-
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS user_keys (
-      user_id           TEXT NOT NULL,
-      salt              TEXT NOT NULL,
-      public_key        TEXT NOT NULL,
-      created_timestamp INTEGER NOT NULL,
-      PRIMARY KEY (user_id)
-    );")
-
-  (sqlite3:execute db "
-    CREATE TABLE IF NOT EXISTS project_key_access (
-      project_id            TEXT NOT NULL,
-      user_id               TEXT NOT NULL,
-      encrypted_project_key TEXT NOT NULL,
-      PRIMARY KEY (project_id, user_id)
-    );"))
+  db)
 
 
 ;;; User key management
