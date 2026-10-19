@@ -1,7 +1,8 @@
 ;; multipart-form.scm
 ;;
-;; Parsing of multipart/form-data request bodies (RFC 7578), the format
-;; browsers use to submit forms that include files.
+;; Parsing of multipart/form-data request bodies (RFC 7578, using the
+;; multipart syntax of RFC 2046), the format browsers use to submit forms
+;; that include files.
 ;;
 ;; A body is a sequence of parts separated by a boundary line,
 ;; "--<boundary>", and closed by "--<boundary>--".  Each part has a block
@@ -21,7 +22,13 @@
 ;;   <bytes>
 ;;   --xyz--
 ;;
-;; Content is kept byte for byte, so binary files pass through unchanged.
+;; The parser is written in a combinator style:
+;; A parser is a procedure from the remaining input to (list value rest),
+;; or #f when the input does not start with what it parses; each grammar
+;; rule below is one such parser, following the ABNF quoted above it.
+;;
+;; The input of the parsers is a position in the body string. A part's
+;; content is taken by searching for the next delimiter.
 
 (module multipart-form
         (
@@ -38,11 +45,12 @@
 
         (import scheme
                 (chicken base)
-                (chicken condition)
                 (chicken io)
                 (chicken string)
                 srfi-1
-                srfi-13)
+                srfi-13
+                srfi-14
+                matchable)
 
 
 ;; One part of a form: the field name, the file name (#f for an ordinary
@@ -56,103 +64,202 @@
   (content-type multipart-part-content-type)
   (data         multipart-part-data))
 
-(define (malformed what)
-  (error 'parse-multipart-body "malformed-multipart" what))
+
+;;; Input
+
+;; The input of a parser: a string and the position of the next
+;; character to read.
+(define (make-input str) (cons str 0))
+(define (input-string in) (car in))
+(define (input-position in) (cdr in))
+(define (input-end? in) (>= (cdr in) (string-length (car in))))
+(define (input-char in) (string-ref (car in) (cdr in)))
+(define (input-advance in n) (cons (car in) (+ (cdr in) n)))
 
 
-;;; Header parameters
+;;; Parser combinators
 
-;; Parse the parameters after a header's first value, as in
-;; `form-data; name="a"; filename="b \"c\".txt"`, into an alist of
-;; (lowercase-name . value).  Values may be tokens or quoted strings with
-;; backslash escapes.
-(define (header-parameters s)
-  (let ((len (string-length s)))
-    (define (skip-spaces i)
-      (if (and (< i len) (memv (string-ref s i) '(#\space #\tab))) (skip-spaces (+ i 1)) i))
-    (define (read-token i stops)
-      (let loop ((j i))
-        (if (and (< j len) (not (memv (string-ref s j) stops)))
-            (loop (+ j 1))
-            (values (string-trim-both (substring s i j)) j))))
-    (define (read-quoted i)               ; i is just after the opening quote
-      (let loop ((j i) (acc '()))
-        (cond ((>= j len) (malformed "unterminated quoted string"))
-              ((char=? (string-ref s j) #\\)
-               (if (< (+ j 1) len)
-                   (loop (+ j 2) (cons (string-ref s (+ j 1)) acc))
-                   (malformed "dangling escape")))
-              ((char=? (string-ref s j) #\") (values (list->string (reverse acc)) (+ j 1)))
-              (else (loop (+ j 1) (cons (string-ref s j) acc))))))
-    ;; Skip the first value (e.g. "form-data") up to the first ';'.
-    (let-values (((first i) (read-token 0 '(#\;))))
-      (let loop ((i i) (acc '()))
-        (let ((i (skip-spaces i)))
-          (cond ((>= i len) (reverse acc))
-                ((char=? (string-ref s i) #\;) (loop (+ i 1) acc))
-                (else
-                 (let-values (((name j) (read-token i '(#\= #\;))))
-                   (if (and (< j len) (char=? (string-ref s j) #\=))
-                       (let ((k (skip-spaces (+ j 1))))
-                         (if (and (< k len) (char=? (string-ref s k) #\"))
-                             (let-values (((value m) (read-quoted (+ k 1))))
-                               (loop m (cons (cons (string-downcase name) value) acc)))
-                             (let-values (((value m) (read-token k '(#\;))))
-                               (loop m (cons (cons (string-downcase name) value) acc)))))
-                       (loop j (cons (cons (string-downcase name) "") acc)))))))))))
+;; One character satisfying pred?.
+(define (char-if pred?)
+  (lambda (in)
+    (and (not (input-end? in))
+         (pred? (input-char in))
+         (list (input-char in) (input-advance in 1)))))
+
+;; The literal string lit.
+(define (lit str)
+  (lambda (in)
+    (let ((end (+ (input-position in) (string-length str))))
+      (and (<= end (string-length (input-string in)))
+           (string=? str (substring (input-string in) (input-position in) end))
+           (list str (input-advance in (string-length str)))))))
+
+;; Zero or more characters satisfying pred?, as a string.
+(define (many pred?)
+  (lambda (in)
+    (let loop ((j (input-position in)))
+      (if (and (< j (string-length (input-string in)))
+               (pred? (string-ref (input-string in) j)))
+          (loop (+ j 1))
+          (list (substring (input-string in) (input-position in) j)
+                (cons (input-string in) j))))))
+
+;; One or more characters satisfying pred?, as a string.
+(define (many1 pred?)
+  (lambda (in)
+    (match ((many pred?) in)
+      (("" rst) #f)
+      (result result))))
+
+;; Zero or more results of the parser f, as a list.
+(define (consume f)
+  (lambda (in)
+    (let loop ((lst (list)) (rst in))
+      (match (f rst)
+        ((a rst) (loop (cons a lst) rst))
+        (else (list (reverse lst) rst))))))
+
+;; The parsers ps one after another; the value is the list of their values.
+(define (seq . ps)
+  (lambda (in)
+    (let loop ((ps ps) (vals '()) (rst in))
+      (if (null? ps)
+          (list (reverse vals) rst)
+          (match ((car ps) rst)
+            ((v rst) (loop (cdr ps) (cons v vals) rst))
+            (else #f))))))
+
+;; The first of the parsers ps that succeeds.
+(define (alt . ps)
+  (lambda (in) (any (lambda (p) (p in)) ps)))
+
+;; The parser p with its value transformed by f; fails when f returns #f.
+(define (using p f)
+  (lambda (in)
+    (match (p in)
+      ((v rst) (let ((r (f v))) (and r (list r rst))))
+      (else #f))))
+
+;; Everything up to the next occurrence of the string stop, which is
+;; left unread.
+(define (until stop)
+  (lambda (in)
+    (let ((j (substring-index stop (input-string in) (input-position in))))
+      (and j (list (substring (input-string in) (input-position in) j)
+                   (cons (input-string in) j))))))
 
 
-;;; Parts
+;;; Character classes (RFC 2045, section 5.1; RFC 5234, appendix B.1)
 
-;; The headers of a part, from the text between its boundary line and the
-;; blank line, as an alist of (lowercase-name . value).
-(define (parse-part-headers text)
-  (filter-map (lambda (line)
-                (let ((colon (string-index line #\:)))
-                  (and colon
-                       (cons (string-downcase (string-trim-both (substring line 0 colon)))
-                             (string-trim-both (substring line (+ colon 1)))))))
-              (string-split text "\r\n")))
+;; token := 1*<any CHAR except SPACE, CTLs, or tspecials>
+;; tspecials := "(" / ")" / "<" / ">" / "@" / "," / ";" / ":" / "\" /
+;;              <"> / "/" / "[" / "]" / "?" / "="
+(define char-set:token
+  (char-set-difference (ucs-range->char-set 33 127)
+                       (string->char-set "()<>@,;:\\\"/[]?=")))
 
-(define (make-part headers data)
-  (let* ((disposition (or (alist-ref "content-disposition" headers string=?)
-                          (malformed "part without Content-Disposition")))
-         (params (header-parameters disposition))
-         (name (or (alist-ref "name" params string=?)
-                   (malformed "part without a field name"))))
-    (make-multipart-part name
-                         (alist-ref "filename" params string=?)
-                         (alist-ref "content-type" headers string=?)
-                         data)))
+(define (token-char? c) (char-set-contains? char-set:token c))
+(define (wsp-char? c) (memv c '(#\space #\tab)))
+(define (field-name-char? c) (and (char>? c #\space) (char<? c #\delete) (not (char=? c #\:))))
+
+(define crlf (lit "\r\n"))
+(define wsp (many wsp-char?))
+
+
+;;; Header parameters (RFC 2045, section 5.1; RFC 2183)
+
+;;  quoted-string := DQUOTE *( qdtext / quoted-pair ) DQUOTE
+;;  qdtext        := <any CHAR except DQUOTE and "\">
+;;  quoted-pair   := "\" CHAR
+(define quoted-string
+  (using (seq (lit "\"")
+              (consume (alt (using (seq (lit "\\") (char-if char?)) cadr)
+                            (char-if (lambda (c) (not (memv c '(#\" #\\)))))))
+              (lit "\""))
+         (lambda (v) (list->string (cadr v)))))
+
+;;  parameter := attribute "=" value
+;;  attribute := token
+;;  value     := token / quoted-string
+(define parameter
+  (using (seq (many1 token-char?) (lit "=") (alt quoted-string (many1 token-char?)))
+         (match-lambda ((attribute _ value) (cons (string-downcase attribute) value)))))
+
+;;  disposition := disposition-type *( ";" parameter )
+;;
+;; The value is the parameters, as an alist of (lowercase-attribute . value).
+(define disposition
+  (using (seq (many1 token-char?) (consume (seq wsp (lit ";") wsp parameter)))
+         (match-lambda ((type params) (map cadddr params)))))
+
+(define (disposition-parameters value)
+  (match (disposition (make-input value))
+    ((params rst) params)
+    (else '())))
+
+
+;;; Parts (RFC 2046, section 5.1.1)
+
+;;  header := field-name ":" *WSP field-value CRLF
+;;
+;; The value is (lowercase-field-name . field-value).
+(define header
+  (using (seq (many1 field-name-char?) (lit ":") wsp (until "\r\n") crlf)
+         (match-lambda ((name _ _ value _)
+                        (cons (string-downcase name) (string-trim-right value))))))
+
+;;  body-part := *header CRLF content
+;;  content   := *OCTET, up to the next delimiter
+;;
+;; Fails for a part whose Content-Disposition names no field.
+(define (body-part delimiter)
+  (using (seq (consume header) crlf (until delimiter))
+         (match-lambda ((headers _ content) (headers->part headers content)))))
+
+(define (headers->part headers content)
+  (let* ((params (disposition-parameters
+                  (or (alist-ref "content-disposition" headers string=?) "")))
+         (name (alist-ref "name" params string=?)))
+    (and name
+         (make-multipart-part name
+                              (alist-ref "filename" params string=?)
+                              (alist-ref "content-type" headers string=?)
+                              content))))
+
+;;  multipart-body    := [preamble CRLF] dash-boundary transport-padding CRLF
+;;                       body-part *encapsulation
+;;                       close-delimiter transport-padding [CRLF epilogue]
+;;  dash-boundary     := "--" boundary
+;;  delimiter         := CRLF dash-boundary
+;;  close-delimiter   := delimiter "--"
+;;  encapsulation     := delimiter transport-padding CRLF body-part
+;;  transport-padding := *LWSP-char
+;;
+;; Also accepts a body with no parts, "--boundary--".  Whatever follows
+;; the close delimiter (the epilogue) is ignored.
+(define (multipart-body boundary)
+  (let* ((dash-boundary   (lit (string-append "--" boundary)))
+         (delimiter       (string-append "\r\n--" boundary))
+         (close-delimiter (lit (string-append delimiter "--")))
+         (part            (body-part delimiter))
+         (first-boundary  (alt dash-boundary
+                               (seq (until delimiter) (lit delimiter))))
+         (encapsulation   (using (seq (lit delimiter) wsp crlf part) cadddr)))
+    (alt (using (seq dash-boundary (lit "--"))
+                (lambda (v) '()))
+         (using (seq first-boundary wsp crlf part (consume encapsulation) close-delimiter)
+                (match-lambda ((_ _ _ first others _) (cons first others)))))))
+
+
+;;; Entry points
 
 ;; The parts of body, a multipart/form-data body delimited by boundary.
 ;; Signals an error with message "malformed-multipart" when body does not
 ;; have that form.
 (define (parse-multipart-body body boundary)
-  (let* ((delimiter (string-append "--" boundary))
-         (separator (string-append "\r\n" delimiter))
-         (len (string-length body))
-         (start (cond ((string-prefix? delimiter body) 0)
-                      ((substring-index separator body)
-                       => (lambda (i) (+ i 2)))       ; skip a preamble
-                      (else (malformed "no boundary")))))
-    ;; i is the index just after a delimiter.
-    (let loop ((i (+ start (string-length delimiter))) (parts '()))
-      (cond ((string-prefix? "--" (substring body i (min len (+ i 2))))
-             (reverse parts))
-            ((not (string-prefix? "\r\n" (substring body i (min len (+ i 2)))))
-             (malformed "boundary not followed by a line break"))
-            (else
-             (let* ((head-start (+ i 2))
-                    (head-end (or (substring-index "\r\n\r\n" body head-start)
-                                  (malformed "part headers not terminated")))
-                    (data-start (+ head-end 4))
-                    (data-end (or (substring-index separator body data-start)
-                                  (malformed "missing closing boundary")))
-                    (part (make-part (parse-part-headers
-                                      (substring body head-start head-end))
-                                     (substring body data-start data-end))))
-               (loop (+ data-end (string-length separator)) (cons part parts))))))))
+  (match ((multipart-body boundary) (make-input body))
+    ((parts rst) parts)
+    (else (error 'parse-multipart-body "malformed-multipart"))))
 
 ;; Read a multipart/form-data body of content-length bytes from port and
 ;; parse it.  Signals "multipart-too-large" when content-length exceeds
@@ -162,7 +269,7 @@
     (error 'read-multipart-body "multipart-too-large" content-length max-length))
   (let ((body (read-string content-length port)))
     (if (or (eof-object? body) (< (string-length body) content-length))
-        (malformed "body shorter than its Content-Length")
+        (error 'read-multipart-body "malformed-multipart" "body shorter than its Content-Length")
         (parse-multipart-body body boundary))))
 
 
