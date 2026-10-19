@@ -13,3 +13,4 @@
 *.link
 *.build.sh
 *.install.sh
+scrutiny.db*

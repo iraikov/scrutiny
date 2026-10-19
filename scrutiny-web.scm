@@ -35,6 +35,9 @@
         srfi-18
         matchable
         base64
+        (chicken blob)
+        (chicken time posix)
+        intarweb
         spiffy
         spiffy-cookies
         http-session
@@ -48,7 +51,8 @@
         project-management
         label-management
         issue-relations
-        advanced-search)
+        advanced-search
+        multipart-form)
 
 
 ;;; ============================================================
@@ -100,6 +104,16 @@
     (("attachments" id) (list id))
     (_ #f)))
 
+(define (issue-attachments-matcher path)
+  (match (path-segments path)
+    (("issues" id "attachments") (list id))
+    (_ #f)))
+
+(define (attachment-delete-matcher path)
+  (match (path-segments path)
+    (("attachments" id "delete") (list id))
+    (_ #f)))
+
 (define (admin-user-roles-matcher path)
   (match (path-segments path)
     (("admin" "users" username "roles") (list username))
@@ -134,6 +148,40 @@
            (thunk token)
            (render-error-page "invalid-request"))))))
 
+;; The parts of the current request when it is multipart/form-data, else
+;; #f.  The body is read here, directly from the request port; it is
+;; limited to an attachment of (max-attachment-size) plus room for the
+;; other fields.
+(define (multipart-request-parts)
+  (let* ((req (current-request))
+         (headers (request-headers req))
+         (type (header-value 'content-type headers))
+         (boundary (header-param 'boundary 'content-type headers))
+         (len (header-value 'content-length headers)))
+    (and (eq? type 'multipart/form-data)
+         boundary
+         (integer? len)
+         (read-multipart-body (request-port req) boundary len
+                              max-length: (+ (max-attachment-size) 65536)))))
+
+;; Like require-web-session-post, for forms sent as multipart/form-data:
+;; thunk receives the session token and the request's parts, and the
+;; CSRF token is taken from the parts.  Falls back to the urlencoded form
+;; when the request is not multipart, with parts '().
+(define (require-web-session-form thunk)
+  (require-web-session
+   (lambda (token)
+     (let ((parts (condition-case (multipart-request-parts)
+                    (e (exn) 'invalid))))
+       (cond ((eq? parts 'invalid) (render-error-page "invalid-request"))
+             ((not parts) (require-web-session-post (lambda (token) (thunk token '()))))
+             (else
+              (let ((expected ($session 'csrf-token))
+                    (submitted (multipart-field parts "csrf_token")))
+                (if (and expected submitted (string=? expected submitted))
+                    (thunk token parts)
+                    (render-error-page "invalid-request")))))))))
+
 (define (render-error-page msg)
   `(div (@ (class "error"))
         ,(cond ((string=? msg "permission-denied")
@@ -142,6 +190,9 @@
                 "Invalid request.")
                ((string-suffix? "not-found" msg)
                 "The requested item was not found.")
+               ((string=? msg "attachment-too-large")
+                (string-append "The file is larger than the limit of "
+                               (format-file-size (max-attachment-size)) "."))
                (else (string-append "Error: " msg)))))
 
 (define (dispatch-api-result result on-success)
@@ -222,30 +273,52 @@
                            (td ,(field-value fields 'priority "")))))
                   issues)))))
 
+;; A link to an attachment, with its size.
+(define (attachment-link a)
+  `(span (a (@ (href ,(string-append "/attachments/" (alist-ref 'id a))))
+            ,(alist-ref 'filename a))
+         " (" ,(format-file-size (alist-ref 'size a)) ")"))
+
 (define (render-comment token c)
-  (let* ((cid (alist-ref 'id c))
-         (author (alist-ref 'author c))
-         (body (alist-ref 'body c))
-         (replies (or (alist-ref 'replies c) '()))
-         (atts-result (api:comment-attachments token cid))
-         (atts (if (and (pair? atts-result) (eq? (car atts-result) 'attachments))
-                   (cadr atts-result)
-                   '())))
+  (let ((author (alist-ref 'author c))
+        (body (alist-ref 'body c))
+        (replies (or (alist-ref 'replies c) '()))
+        (atts (or (alist-ref 'attachments c) '())))
     `(div (@ (class "comment") (style "margin-left:1em;border-left:1px solid #ccc;padding-left:0.5em"))
           (p (b ,(or author "")))
           (p ,(or body ""))
           ,(if (null? atts)
                '()
-               `(p "Attachments: "
-                   ,@(map (lambda (a)
-                            `(span
-                              (a (@ (href ,(string-append "/attachments/" (alist-ref 'id a))))
-                                 ,(alist-ref 'filename a))
-                              " "))
-                          atts)))
+               `(p "Attachments: " ,@(map (lambda (a) `(,(attachment-link a) " ")) atts)))
           ,@(map (lambda (r) (render-comment token r)) replies))))
 
-(define (render-issue-detail token isu labels id)
+;; Every attachment of the issue, with who added it and when, a delete
+;; button for each, and a form to attach another file.
+(define (render-attachments id atts)
+  `(div (@ (class "attachments"))
+        (h2 "Attachments")
+        ,(if (null? atts)
+             '(p "No attachments.")
+             `(table (@ (border "1"))
+                (tr (th "File") (th "Added by") (th "Added") (th ""))
+                ,@(map (lambda (a)
+                         `(tr (td ,(attachment-link a))
+                              (td ,(or (alist-ref 'uploader a) ""))
+                              (td ,(seconds->string (alist-ref 'created-at a) "%Y-%m-%d %H:%M"))
+                              (td (form (@ (action ,(string-append "/attachments/"
+                                                                  (alist-ref 'id a) "/delete"))
+                                           (method "post") (style "display:inline"))
+                                        ,(csrf-field)
+                                        (input (@ (type "submit") (value "Delete")))))))
+                       atts)))
+        (form (@ (action ,(string-append "/issues/" id "/attachments")) (method "post")
+                 (enctype "multipart/form-data"))
+              ,(csrf-field)
+              (input (@ (type "file") (name "file")))
+              " "
+              (input (@ (type "submit") (value "Attach file"))))))
+
+(define (render-issue-detail token isu labels id #!optional (atts '()))
   (let* ((fields (alist-ref 'fields isu))
          (title (field-value fields 'title ""))
          (status (field-value fields 'status ""))
@@ -266,12 +339,15 @@
                   (style "display:inline"))
                ,(csrf-field)
                (input (@ (type "submit") (value "Delete")))))
+      ,(render-attachments id atts)
       (h2 "Comments")
       ,@(map (lambda (c) (render-comment token c)) comments)
       (h3 "Add comment")
-      (form (@ (action ,(string-append "/issues/" id "/comments")) (method "post"))
+      (form (@ (action ,(string-append "/issues/" id "/comments")) (method "post")
+               (enctype "multipart/form-data"))
             ,(csrf-field)
             (textarea (@ (name "body") (rows "4") (cols "60")) "")
+            (div (label "Attach a file: ") (input (@ (type "file") (name "file"))))
             (div (input (@ (type "submit") (value "Add Comment"))))))))
 
 (define (render-login-page error-msg)
@@ -421,7 +497,11 @@
           (dispatch-api-result
            (api:issue-labels token id)
            (lambda (labels-result)
-             (render-issue-detail token (cadr issue-result) (cadr labels-result) id))))))))
+             (dispatch-api-result
+              (api:issue-attachments token id)
+              (lambda (atts-result)
+                (render-issue-detail token (cadr issue-result) (cadr labels-result) id
+                                     (cadr atts-result)))))))))))
   use-session: #t
   method: '(GET))
 
@@ -468,17 +548,66 @@
   use-session: #t
   method: '(POST))
 
+;; Attach the file part of a form to issue id (and comment-id, when
+;; given), then continue with on-success.
+(define (upload-part token id file comment-id on-success)
+  (dispatch-api-result
+   (api:upload-attachment token id
+                          (multipart-part-filename file)
+                          (multipart-part-content-type file)
+                          (base64-encode (multipart-part-data file))
+                          comment-id)
+   (lambda (result) (on-success))))
+
+(define (too-large? file)
+  (and file (> (string-length (multipart-part-data file)) (max-attachment-size))))
+
+;; A comment, optionally with a file.  The form is multipart so that it
+;; can carry the file; a urlencoded post (no file) is accepted too.
 (define-page issue-comments-matcher
+  (lambda (id)
+    (require-web-session-form
+     (lambda (token parts)
+       (let ((body (if (null? parts) ($ 'body) (multipart-field parts "body")))
+             (file (and (pair? parts) (multipart-file parts "file")))
+             (username (or ($session 'username) ""))
+             (back (lambda () (redirect-to (string-append "/issues/" id)))))
+         (cond ((too-large? file) (render-error-page "attachment-too-large"))
+               ((or (not body) (string-null? (string-trim-both body))) (back))
+               (else
+                (dispatch-api-result
+                 (api:comment-issue token id username body)
+                 (lambda (result)
+                   (if file
+                       (upload-part token id file (cadr result) back)
+                       (back))))))))))
+  use-session: #t
+  method: '(POST))
+
+;; A file attached to the issue itself.
+(define-page issue-attachments-matcher
+  (lambda (id)
+    (require-web-session-form
+     (lambda (token parts)
+       (let ((file (and (pair? parts) (multipart-file parts "file")))
+             (back (lambda () (redirect-to (string-append "/issues/" id)))))
+         (cond ((not file) (back))
+               ((too-large? file) (render-error-page "attachment-too-large"))
+               (else (upload-part token id file #f back)))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page attachment-delete-matcher
   (lambda (id)
     (require-web-session-post
      (lambda (token)
-       (let ((body ($ 'body))
-             (username (or ($session 'username) "")))
-         (if (or (not body) (string-null? (string-trim-both body)))
-             (redirect-to (string-append "/issues/" id))
-             (dispatch-api-result
-              (api:comment-issue token id username body)
-              (lambda (result) (redirect-to (string-append "/issues/" id)))))))))
+       (dispatch-api-result
+        (api:attachment-info token id)
+        (lambda (info)
+          (let ((issue-id (alist-ref 'issue-id (cadr info))))
+            (dispatch-api-result
+             (api:delete-attachment token id)
+             (lambda (result) (redirect-to (string-append "/issues/" issue-id))))))))))
   use-session: #t
   method: '(POST))
 
@@ -487,15 +616,18 @@
     (require-web-session
      (lambda (token)
        (dispatch-api-result
-        (api:get-attachment token id)
+        (api:attachment-content token id)
         (lambda (result)
-          (let* ((alist (cadr result))
-                 (bytes (base64-decode (alist-ref 'data alist)))
-                 (ct (alist-ref 'content-type alist))
-                 (filename (alist-ref 'filename alist)))
+          (let* ((meta (cadr result))
+                 (bytes (blob->string (caddr result)))
+                 (ct (alist-ref 'content-type meta))
+                 (filename (safe-attachment-filename (alist-ref 'filename meta))))
+            ;; nosniff keeps a browser from rendering, say, an uploaded
+            ;; HTML file as a page of this site.
             (awful-response-headers
              `((content-type ,ct)
-               (content-disposition ,(vector 'attachment (list (cons 'filename filename))))))
+               (content-disposition ,(vector 'attachment (list (cons 'filename filename))))
+               (x-content-type-options "nosniff")))
             `(literal ,bytes)))))))
   no-template: #t
   use-session: #t

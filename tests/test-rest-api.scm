@@ -18,6 +18,7 @@
         srfi-13
         srfi-18
         srfi-69
+        base64
         test
         json
         (prefix sqlite3 sqlite3:)
@@ -84,6 +85,9 @@
 ;; uri-str is passed with the "http://host:port" prefix already
 ;; stripped, i.e. just the request path+query, to keep this a thin
 ;; wire-level client rather than a general HTTP client.
+;; The header block of the most recent response, for tests of headers.
+(define last-response-head "")
+
 (define (http-request method path #!optional body headers)
   (let-values (((in out) (tcp-connect "localhost" test-server-port)))
     (let* ((body-str (or body ""))
@@ -111,6 +115,7 @@
                (status-line (car (string-split response-text "\r\n")))
                (status (string->number (cadr (string-split status-line " "))))
                (response-body (if header-end (substring response-text (+ header-end 4)) "")))
+          (set! last-response-head (if header-end (substring response-text 0 header-end) ""))
           (cons status response-body))))))
 
 ;; Make authenticated request
@@ -692,6 +697,112 @@
     (test "returns 200 status" 200 (car result))
     (test "returns CORS headers" #t
           (string? (cdr result)))))
+
+;; -- Attachment Tests -------------------------------------------------------
+
+(define all-bytes (list->string (map integer->char (iota 256))))
+(define (api path) (format "~A/api/v1/~A" test-base-url path))
+(define (post-json path token data)
+  (http-request-auth 'POST (api path) token (json-write->string data)))
+(define att-issue-id
+  (json-get-nested (parse-json (cdr (post-json "issues" rest-test-token
+                                               '((fields . ((title . "With files")))))))
+                   '(issue id)))
+(define att-comment-id
+  (json-get (parse-json (cdr (post-json (format "issues/~A/comments" att-issue-id) rest-test-token
+                                        '((author . "tester") (body . "see file")))))
+            'message))
+(define att-upload
+  (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+             `((filename . "bytes.bin") (data . ,(base64-encode all-bytes)))))
+(define att-id (json-get-nested (parse-json (cdr att-upload)) '(attachment id)))
+
+(test-group "attachment endpoints"
+
+  (test "upload returns 200" 200 (car att-upload))
+  (test "upload reports the size" 256
+        (json-get-nested (parse-json (cdr att-upload)) '(attachment size)))
+  (test "upload to a comment names the comment" att-comment-id
+        (json-get-nested
+         (parse-json (cdr (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+                                     `((filename . "note.txt") (data . ,(base64-encode "hi"))
+                                       (comment_id . ,att-comment-id)))))
+         '(attachment comment-id)))
+  (test "upload without data is a 400" 400
+        (car (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+                        '((filename . "x")))))
+  (test "upload to an unknown issue is a 404" 404
+        (car (post-json "issues/no-such-issue/attachments" rest-test-token
+                        `((filename . "x") (data . ,(base64-encode "x"))))))
+
+  (test "the issue lists both attachments" 2
+        (length (json-get (parse-json (cdr (http-request-auth
+                                            'GET (api (format "issues/~A/attachments" att-issue-id))
+                                            rest-test-token)))
+                          'attachments)))
+  (test "the comment lists its attachment" 1
+        (length (json-get (parse-json (cdr (http-request-auth
+                                            'GET (api (format "comments/~A/attachments" att-comment-id))
+                                            rest-test-token)))
+                          'attachments)))
+
+  (let ((meta (parse-json (cdr (http-request-auth
+                                'GET (api (format "attachments/~A" att-id))
+                                rest-test-token)))))
+    (test "metadata has the filename" "bytes.bin" (json-get-nested meta '(attachment filename)))
+    (test "metadata has no data by default" #f (json-get-nested meta '(attachment data))))
+  (test "include=data adds the base64 data" (base64-encode all-bytes)
+        (json-get-nested (parse-json (cdr (http-request-auth
+                                           'GET (api (format "attachments/~A?include=data"
+                                                             att-id))
+                                           rest-test-token)))
+                         '(attachment data)))
+
+  (let ((content (http-request-auth 'GET (api (format "attachments/~A/content" att-id))
+                                    rest-test-token)))
+    (test "content returns 200" 200 (car content))
+    (test "content is the exact bytes" all-bytes (cdr content))
+    (test-assert "content is offered as a download named after the file"
+                 (let ((head (string-downcase last-response-head)))
+                   (and (substring-index "content-disposition: attachment" head)
+                        (substring-index "bytes.bin" head))))
+    (test-assert "content is marked nosniff"
+                 (substring-index "nosniff" (string-downcase last-response-head))))
+
+  ;; The limit is the server's, so these run against a server restarted
+  ;; with a 10-byte limit.
+  (stop-rest-server)
+  (start-rest-server port: test-server-port debug: #f max-attachment-size: 10)
+  (thread-sleep! 0.5)
+  (test "an oversized body is refused with 413" 413
+        (begin
+          (car (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+                          `((filename . "big") (data . ,(base64-encode (make-string 100000 #\a))))))))
+  (test "an attachment over the size limit is refused with 413" 413
+        (begin
+          (car (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+                          `((filename . "big") (data . ,(base64-encode (make-string 11 #\a))))))))
+
+  (test "an attachment at the size limit is accepted" 200
+        (car (post-json (format "issues/~A/attachments" att-issue-id) rest-test-token
+                        `((filename . "fits") (data . ,(base64-encode (make-string 10 #\a)))))))
+  (stop-rest-server)
+  (start-rest-server port: test-server-port debug: #f)
+  (thread-sleep! 0.5)
+
+  (test "the server-path upload endpoint is gone" 404
+        (car (post-json "attachments" rest-test-token
+                        '((comment_id . "x") (filepath . "/etc/passwd")))))
+  (test "the server-path download endpoint is gone" 404
+        (car (post-json (format "attachments/~A/download" att-id) rest-test-token
+                        '((output_path . "/tmp/x")))))
+
+  (test "delete returns 200" 200
+        (car (http-request-auth 'DELETE (api (format "attachments/~A" att-id))
+                                rest-test-token)))
+  (test "a deleted attachment is a 404" 404
+        (car (http-request-auth 'GET (api (format "attachments/~A/content" att-id))
+                                rest-test-token))))
 
 (test-group "POST /auth/reset-request rate limit"
   (define (reset-request)

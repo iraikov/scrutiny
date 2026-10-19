@@ -7,6 +7,7 @@
 
 (import scheme
         (chicken base)
+        (chicken blob)
         (chicken condition)
         (chicken file)
         (chicken io)
@@ -16,6 +17,7 @@
         srfi-1
         srfi-13
         datatype
+        sql-null
         test
         schema-migrations
         (prefix sqlite3 sqlite3:))
@@ -90,7 +92,7 @@
 ;; changes existing rows, add an upgrade fixture and a test for it below,
 ;; then raise the number.
 (test-assert "latest migration has been checked for an upgrade fixture"
-             (= latest-version 3))
+             (= latest-version 4))
 
 (test-end "migrations are append-only")
 
@@ -128,8 +130,8 @@
           "repository_uri" "repository_type" "repository_credentials" "encryption_key")
         (columns db "projects"))
   (test "project rows are kept" "Alpha" (scalar db "SELECT name FROM projects WHERE id = 'p1'"))
-  (test "attachment rows are kept" "aGVsbG8="
-        (scalar db "SELECT data FROM attachments WHERE id = 'a1'"))
+  (test "attachment rows are kept, decoded to bytes" "hello"
+        (blob->string (scalar db "SELECT data FROM attachments WHERE id = 'a1'")))
   (test-assert "attachments get a created_at time"
                (integer? (scalar db "SELECT created_at FROM attachments WHERE id = 'a1'")))
   (test "a backup is taken first" 1 (length (backups-of file)))
@@ -150,6 +152,57 @@
   (test "its rows are kept" "Alpha" (scalar db "SELECT name FROM projects WHERE id = 'p1'")))
 
 (test-end "pre-versioning databases")
+
+
+;;; Upgrades of databases holding data
+
+(test-begin "upgrades")
+
+;; A new database migrated to version, then loaded with the fixture.
+(define (database-at version fixture)
+  (let* ((file (fresh-file))
+         (db   (sqlite3:open-database file)))
+    (migrate-db! db db-file: file target: version)
+    (execute-script! db (read-file (make-pathname "tests/fixtures" fixture)))
+    (values db file)))
+
+(define (attachment-column db id column)
+  (scalar db (string-append "SELECT " column " FROM attachments WHERE id = ?") id))
+
+(let-values (((db file) (database-at 3 "at_0003.sql")))
+  (test "a database at 0003 migrates to the latest version" latest-version
+        (migrate-db! db db-file: file))
+  (test "its schema has the shape of its version" '() (verify-schema db))
+  (test "base64 data is decoded to the exact bytes"
+        (list->string (map integer->char (iota 256)))
+        (blob->string (attachment-column db "a1" "data")))
+  (test "size is the decoded length" 256 (attachment-column db "a1" "size"))
+  (test "sha256 is the digest of the bytes"
+        "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+        (attachment-column db "a1" "sha256"))
+  (test "issue_id is the issue of the comment" "i1" (attachment-column db "a1" "issue_id"))
+  (test "comment_id is kept" "c1" (attachment-column db "a1" "comment_id"))
+  (test "uploader_id is the user named as the comment's author" "u1"
+        (attachment-column db "a1" "uploader_id"))
+  (test "created_at is kept" 1700000003 (attachment-column db "a1" "created_at"))
+  (test "an empty file has size 0" 0 (attachment-column db "a2" "size"))
+  (test "and the digest of no bytes"
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        (attachment-column db "a2" "sha256"))
+  (test "an author matching no user leaves uploader_id empty" #t
+        (sql-null? (attachment-column db "a2" "uploader_id")))
+  (test "a missing content type becomes application/octet-stream"
+        "application/octet-stream" (attachment-column db "a2" "content_type")))
+
+(let-values (((db file) (database-at 3 "at_0003.sql")))
+  (sqlite3:execute db "DELETE FROM comments WHERE id = 'c2'")
+  (test "an attachment whose comment is gone makes 0004 fail" '(execute-failed 4)
+        (error-tag (migration-error-of (lambda () (migrate-db! db db-file: file)))))
+  (test "and roll back, keeping the attachment as it was" "empty.txt"
+        (attachment-column db "a2" "filename"))
+  (test "at version 3" 3 (applied-version db)))
+
+(test-end "upgrades")
 
 
 ;;; Refusals

@@ -76,6 +76,20 @@ scrutiny logout
 
 Run `scrutiny` with no arguments (or `scrutiny help`) for the full command list, including project, label, relation, and attachment management.
 
+### Attachments
+
+Files can be attached to an issue, or to one of its comments. `view` shows each comment's ID and the files attached to the issue and its comments.
+
+```bash
+scrutiny attach-file <issue-id> report.pdf               # attach to the issue
+scrutiny attach-file <issue-id> log.txt <comment-id>     # attach to a comment
+scrutiny issue-attachments <issue-id>                    # list with sizes and IDs
+scrutiny download-attachment <attachment-id> [path]      # default: current directory
+scrutiny delete-attachment <attachment-id>
+```
+
+Attachments are limited to 10 MB each. Only the person who added a file, or a user with the `delete_issue` permission (an admin), can delete it. Deleting an issue deletes its comments and attachments too.
+
 ## Getting started: the web interface
 
 The web UI (`scrutiny-web.scm`) is a library extension, not a standalone program, so it needs to be started it from a short Scheme script. Create a file, e.g. `start-web.scm`:
@@ -105,7 +119,7 @@ Scrutiny Web UI server started on port 8080
 Visit `http://localhost:8080/login`, log in with a user you registered via the CLI (or via the API), and you can:
 
 - list, view, create, edit, delete, and comment on issues at `/issues`
-- download comment attachments
+- attach files to an issue or with a comment, download them, and delete them
 - manage users and roles at `/admin/users` and `/admin/roles` (admin only)
 
 Log out from the nav bar, or `Ctrl-C` the process to stop the server.
@@ -136,6 +150,21 @@ scrutiny db-verify [file]       # compare the schema with its recorded version
 ```
 
 See [docs/SCHEMA.md](docs/SCHEMA.md) for how versioning works and the rules for changing the schema.
+
+## REST attachment endpoints
+
+All need an `Authorization: Bearer <token>` header. File data is sent and returned as base64 in JSON, except by `/content`, which returns the raw bytes.
+
+| Method and path | Purpose |
+|---|---|
+| `POST /api/v1/issues/:id/attachments` | Upload. Body: `{"filename": ..., "data": "<base64>", "content_type": ..., "comment_id": ...}`; the last two are optional. Returns the metadata. |
+| `GET /api/v1/issues/:id/attachments` | Metadata of every file of the issue, including its comments' files. |
+| `GET /api/v1/comments/:id/attachments` | Metadata of one comment's files. |
+| `GET /api/v1/attachments/:id` | Metadata (`id`, `issue-id`, `comment-id`, `filename`, `content-type`, `size`, `sha256`, `uploader`, `created-at`); add `?include=data` for the base64 data. |
+| `GET /api/v1/attachments/:id/content` | The file itself, as a download. |
+| `DELETE /api/v1/attachments/:id` | Delete (uploader or `delete_issue` permission). |
+
+An upload over the size limit gets `413`. `start-rest-server` takes `max-attachment-size:` (in bytes) to change the limit.
 
 ## Running the tests
 

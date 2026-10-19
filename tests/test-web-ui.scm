@@ -85,7 +85,8 @@
    (map (lambda (p) (string-append (enc (car p)) "=" (enc (cdr p)))) pairs)
    "&"))
 
-(define (web-http-request method path #!optional body cookie)
+(define (web-http-request method path #!optional body cookie
+                          (content-type "application/x-www-form-urlencoded"))
   (let-values (((in out) (tcp-connect "localhost" web-test-port)))
     (let* ((body-str (or body ""))
            (content-length (string-length body-str))
@@ -96,7 +97,7 @@
                           "Connection: close"
                           (and cookie (format "Cookie: ~A" cookie))
                           (and (> content-length 0)
-                               "Content-Type: application/x-www-form-urlencoded")
+                               (string-append "Content-Type: " content-type))
                           (and (> content-length 0)
                                (format "Content-Length: ~A" content-length))))))
       (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
@@ -127,8 +128,10 @@
     (and pair (cdr pair))))
 
 ;; A request result: (status location cookie-value headers body)
-(define (do-request method path #!optional body cookie)
-  (let-values (((status headers-text resp-body) (web-http-request method path body cookie)))
+(define (do-request method path #!optional body cookie
+                    (content-type "application/x-www-form-urlencoded"))
+  (let-values (((status headers-text resp-body)
+                (web-http-request method path body cookie content-type)))
     (let* ((headers (parse-headers headers-text))
            (location (header-ref headers "Location"))
            (set-cookie-raw (header-ref headers "Set-Cookie"))
@@ -146,6 +149,35 @@
 
 (define (path-last-segment path)
   (last (string-split path "/")))
+
+;; A multipart/form-data body with the given ordinary fields, (name .
+;; value), and files, (name filename content-type data).  Returns the
+;; body and its Content-Type header value.
+(define multipart-boundary "scrutiny-test-boundary-7MA4YWxkTrZu0gW")
+
+(define (multipart-encode fields files)
+  (values
+   (string-append
+    (apply string-append
+           (map (lambda (f)
+                  (string-append "--" multipart-boundary "\r\n"
+                                 "Content-Disposition: form-data; name=\"" (car f) "\"\r\n\r\n"
+                                 (cdr f) "\r\n"))
+                fields))
+    (apply string-append
+           (map (lambda (f)
+                  (string-append "--" multipart-boundary "\r\n"
+                                 "Content-Disposition: form-data; name=\"" (car f)
+                                 "\"; filename=\"" (cadr f) "\"\r\n"
+                                 "Content-Type: " (caddr f) "\r\n\r\n"
+                                 (cadddr f) "\r\n"))
+                files))
+    "--" multipart-boundary "--\r\n")
+   (string-append "multipart/form-data; boundary=" multipart-boundary)))
+
+(define (post-multipart path fields files cookie)
+  (let-values (((body content-type) (multipart-encode fields files)))
+    (do-request "POST" path body cookie content-type)))
 
 (define (extract-csrf-token html)
   (let ((idx (substring-index "name=\"csrf_token\"" html)))
@@ -267,7 +299,10 @@
   (test-assert "deleted issue no longer shows its title on re-fetch"
     (not (substring-index "Updated Issue Title" (result-body get-r)))))
 
-;; 7. Attachment download
+;; 7. Attachments: upload with a comment and on their own, list,
+;; download, delete
+(define all-bytes (list->string (map integer->char (iota 256))))
+
 (let* ((admin-session (api:login admin-username admin-password 60))
        (admin-token (alist-ref 'id (cadr admin-session)))
        (issue-r (let* ((csrf (csrf-for "/issues/new" admin-cookie))
@@ -276,22 +311,62 @@
                                 ("priority" . "Medium") ("description" . "")
                                 ("csrf_token" . ,csrf)))))
                   (do-request "POST" "/issues" body admin-cookie)))
-       (issue-id (path-last-segment (result-location issue-r)))
-       (comment-result (api:comment-issue admin-token issue-id admin-username "comment for attachment"))
-       (comment-id (cadr comment-result))
-       (attach-content "hello attachment world")
-       (tmp-path (format "/tmp/scrutiny-web-test-attach-~A.txt" (current-seconds))))
-  (with-output-to-file tmp-path (lambda () (display attach-content)))
-  (let* ((attach-result (api:attach-file admin-token comment-id tmp-path))
-         (att-alist (cadr attach-result))
-         (attachment-id (alist-ref 'id att-alist)))
-    (let ((r (do-request "GET" (string-append "/attachments/" attachment-id) #f admin-cookie)))
-      (test "attachment download returns 200" 200 (result-status r))
-      (test-assert "attachment content-disposition forces download"
-        (let ((cd (result-header r "Content-Disposition")))
-          (and cd (substring-index "attachment" cd))))
-      (test "attachment body round-trips to original content" attach-content (result-body r))))
-  (delete-file tmp-path))
+       (iid (path-last-segment (result-location issue-r)))
+       (view-path (string-append "/issues/" iid))
+       (attachments (lambda ()
+                      (cadr (api:issue-attachments admin-token iid)))))
+
+  (let* ((csrf (csrf-for view-path admin-cookie))
+         (r (post-multipart (string-append view-path "/comments")
+                            `(("csrf_token" . ,csrf) ("body" . "comment with a file"))
+                            `(("file" "bytes.bin" "application/octet-stream" ,all-bytes))
+                            admin-cookie)))
+    (test "a comment with a file redirects back to the issue" 302 (result-status r)))
+
+  (let ((page (result-body (do-request "GET" view-path #f admin-cookie))))
+    (test-assert "the comment is shown" (substring-index "comment with a file" page))
+    (test-assert "its file is linked" (substring-index "bytes.bin" page))
+    (test-assert "with its size" (substring-index "256 B" page)))
+
+  (let* ((att (car (attachments)))
+         (r (do-request "GET" (string-append "/attachments/" (alist-ref 'id att)) #f admin-cookie)))
+    (test "the uploaded file belongs to the comment" #t (string? (alist-ref 'comment-id att)))
+    (test "the uploader is the logged-in user" admin-username (alist-ref 'uploader att))
+    (test "attachment download returns 200" 200 (result-status r))
+    (test-assert "attachment content-disposition forces download"
+      (let ((cd (result-header r "Content-Disposition")))
+        (and cd (substring-index "attachment" cd))))
+    (test "attachment download is marked nosniff" "nosniff"
+          (result-header r "X-Content-Type-Options"))
+    (test "attachment body round-trips byte for byte" all-bytes (result-body r)))
+
+  (let* ((csrf (csrf-for view-path admin-cookie))
+         (r (post-multipart (string-append view-path "/attachments")
+                            `(("csrf_token" . ,csrf))
+                            `(("file" "notes.txt" "text/plain" "issue-level notes"))
+                            admin-cookie)))
+    (test "a file attached to the issue redirects back" 302 (result-status r))
+    (test "the issue now has two attachments" 2 (length (attachments)))
+    (test-assert "the issue-level file has no comment"
+      (find (lambda (a) (and (equal? (alist-ref 'filename a) "notes.txt")
+                             (not (alist-ref 'comment-id a))))
+            (attachments))))
+
+  (let ((r (post-multipart (string-append view-path "/attachments")
+                           '()
+                           `(("file" "sneaky.txt" "text/plain" "no csrf"))
+                           admin-cookie)))
+    (test-assert "an upload without a CSRF token is rejected"
+      (substring-index "Invalid request" (result-body r)))
+    (test "and stores nothing" 2 (length (attachments))))
+
+  (let* ((victim (car (attachments)))
+         (csrf (csrf-for view-path admin-cookie))
+         (r (do-request "POST" (string-append "/attachments/" (alist-ref 'id victim) "/delete")
+                        (form-urlencode-pairs `(("csrf_token" . ,csrf)))
+                        admin-cookie)))
+    (test "deleting an attachment redirects to its issue" 302 (result-status r))
+    (test "and removes it" 1 (length (attachments)))))
 
 ;; 8. Admin page rejects non-admin
 (define plain-cookie #f)

@@ -12,6 +12,8 @@
         (chicken tcp)
         (chicken condition)
         (chicken process)
+        (chicken blob)
+        (chicken sort)
         (prefix sqlite3 sqlite3:)
         srfi-1
         srfi-13
@@ -21,6 +23,7 @@
         intarweb
         uri-common
         json
+        base64
         test
         scrutiny-lib
         credentials
@@ -28,6 +31,7 @@
         label-management
         issue-relations
         advanced-search
+        multipart-form
         auth-interface
         local-auth-provider
         session-interface
@@ -782,210 +786,236 @@
   (test "no extension" "application/octet-stream" (guess-content-type "Makefile"))
   (test "uppercase extension" "image/png" (guess-content-type "IMAGE.PNG")))
 
-;; -- file->attachment -------------------------------------------------------
+;; Every byte value once, to check that binary data survives unchanged.
+(define all-bytes (list->string (map integer->char (iota 256))))
+
+(define (read-binary-file path)
+  (call-with-input-file path (lambda (p) (or (read-string #f p) "")) #:binary))
+
+;; -- bytes->attachment and file->attachment ---------------------------------
+
+(test-group "bytes->attachment"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+    (let ((att (bytes->attachment issue-id "bytes.bin" #f all-bytes
+                                  comment-id: comment-id uploader-id: "u-1")))
+      (test "returns attachment record" #t (attachment? att))
+      (test "issue-id set" issue-id (attachment-issue-id att))
+      (test "comment-id set" comment-id (attachment-comment-id att))
+      (test "uploader-id set" "u-1" (attachment-uploader-id att))
+      (test "size is the byte count" 256 (attachment-size att))
+      (test "sha256 of the bytes"
+            "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
+            (attachment-sha256 att))
+      (test "data is a blob" #t (blob? (attachment-data att)))
+      (test "content type guessed from name" "application/octet-stream"
+            (attachment-content-type att)))
+    (test "an issue-level attachment has no comment" #f
+          (attachment-comment-id (bytes->attachment issue-id "a.txt" #f "x")))
+    (test "the file name is made safe" "passwd"
+          (attachment-filename (bytes->attachment issue-id "../../etc/passwd" #f "x")))))
 
 (test-group "file->attachment"
-  (let* ((content "Hello, World!")
-         (temp-file (create-temp-file content "test-attach.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let ((attachment (file->attachment temp-file comment-id)))
-            (test "returns attachment record" #t (attachment? attachment))
-            (test "comment-id set" comment-id (attachment-comment-id attachment))
-            (test "filename correct" "test-attach.txt" (attachment-filename attachment))
-            (test "content-type detected" "text/plain" (attachment-content-type attachment))
-            (test "data is base64 encoded" #t (string? (attachment-data attachment)))
-            (test "data is non-empty" #t (> (string-length (attachment-data attachment)) 0)))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
+  (let ((temp-file (create-temp-file "Hello, World!" "test-attach.txt")))
+    (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+      (let ((att (file->attachment temp-file issue-id comment-id: comment-id)))
+        (test "filename is the base name" "test-attach.txt" (attachment-filename att))
+        (test "content-type detected" "text/plain" (attachment-content-type att))
+        (test "size is the file size" 13 (attachment-size att))
+        (test "data holds the bytes" "Hello, World!" (blob->string (attachment-data att)))))
+    (delete-file temp-file))
+  (test "missing file signals an error" 'error
+        (condition-case (file->attachment "/nonexistent/path/file.txt" "issue")
+          (e () 'error))))
 
-;; -- save-attachment --------------------------------------------------------
+;; -- save, get, list, delete -------------------------------------------------
 
-(test-group "save-attachment"
-  (let* ((content "Test content for saving")
-         (temp-file (create-temp-file content "save-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (saved (save-attachment att)))
-            (test "returns attachment record" #t (attachment? saved))
-            (test "id preserved" (attachment-id att) (attachment-id saved))
-            (test "stored in database" #t
-                  (let ((rows (sqlite3:map-row (lambda (id) id) (get-db)
-                               "SELECT 1 FROM attachments WHERE id = ?"
-                               (attachment-id att))))
-                    (not (null? rows)))))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
+(test-group "save-attachment and get-attachment"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+    (let* ((saved (save-attachment (bytes->attachment issue-id "bytes.bin" #f all-bytes
+                                                      comment-id: comment-id)))
+           (back (get-attachment (attachment-id saved)))
+           (meta (get-attachment-metadata (attachment-id saved))))
+      (test "binary data round-trips exactly" all-bytes
+            (blob->string (attachment-data back)))
+      (test "size is stored" 256 (attachment-size back))
+      (test "sha256 is stored" (attachment-sha256 saved) (attachment-sha256 back))
+      (test "issue-id is stored" issue-id (attachment-issue-id back))
+      (test "metadata leaves out the data" #f (attachment-data meta))
+      (test "metadata has the filename" "bytes.bin" (attachment-filename meta))
+      (test "missing attachment is #f" #f (get-attachment "no-such-id"))
+      (test "missing metadata is #f" #f (get-attachment-metadata "no-such-id")))
+    (test "an empty file can be stored" 0
+          (attachment-size (save-attachment (bytes->attachment issue-id "empty" #f ""))))))
 
-;; -- get-attachment ---------------------------------------------------------
+(test-group "save-attachment checks"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment))
+               ((other-issue other-comment) (make-test-issue-with-comment)))
+    (define (save-message att)
+      (condition-case (begin (save-attachment att) "saved")
+        (e (exn) ((condition-property-accessor 'exn 'message) e))))
+    (test "unknown issue is refused" "issue-not-found"
+          (save-message (bytes->attachment "no-such-issue" "a" #f "x")))
+    (test "a comment of another issue is refused" "comment-not-found"
+          (save-message (bytes->attachment issue-id "a" #f "x" comment-id: other-comment)))
+    (test "a file over the size limit is refused" "attachment-too-large"
+          (parameterize ((max-attachment-size 10))
+            (save-message (bytes->attachment issue-id "a" #f "01234567890"))))
+    (test "a file at the size limit is accepted" "saved"
+          (parameterize ((max-attachment-size 10))
+            (save-message (bytes->attachment issue-id "a" #f "0123456789"))))))
 
-(test-group "get-attachment"
-  (let* ((content "Content for retrieval test")
-         (temp-file (create-temp-file content "get-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (saved (save-attachment att))
-                 (retrieved (get-attachment (attachment-id att))))
-            (test "retrieved record" #t (attachment? retrieved))
-            (test "id matches" (attachment-id saved) (attachment-id retrieved))
-            (test "comment-id matches" (attachment-comment-id saved) (attachment-comment-id retrieved))
-            (test "filename matches" (attachment-filename saved) (attachment-filename retrieved))
-            (test "content-type matches" (attachment-content-type saved) (attachment-content-type retrieved))
-            (test "data matches" (attachment-data saved) (attachment-data retrieved))
-            (test "non-existent returns #f" #f (get-attachment "no-such-id")))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
-
-;; -- get-attachment-metadata ------------------------------------------------
-
-(test-group "get-attachment-metadata"
-  (let* ((content "Content for metadata test")
-         (temp-file (create-temp-file content "meta-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (saved (save-attachment att))
-                 (meta (get-attachment-metadata (attachment-id att))))
-            (test "returns list" #t (list? meta))
-            (test "has 4 elements" 4 (length meta))
-            (test "id correct" (attachment-id att) (list-ref meta 0))
-            (test "comment-id correct" comment-id (list-ref meta 1))
-            (test "filename correct" "meta-test.txt" (list-ref meta 2))
-            (test "content-type correct" "text/plain" (list-ref meta 3))
-            (test "non-existent returns #f" #f (get-attachment-metadata "no-such-id")))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
-
-;; -- delete-attachment ------------------------------------------------------
+(test-group "listing attachments"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+    (let* ((on-issue (save-attachment (bytes->attachment issue-id "issue.txt" #f "i")))
+           (on-comment (save-attachment (bytes->attachment issue-id "comment.txt" #f "c"
+                                                           comment-id: comment-id)))
+           (for-issue (list-attachments-for-issue issue-id))
+           (for-comment (list-attachments-for-comment comment-id)))
+      (test "an issue lists its own and its comments' attachments"
+            (sort (list (attachment-id on-issue) (attachment-id on-comment)) string<?)
+            (sort (map attachment-id for-issue) string<?))
+      (test "a comment lists only its own" (list (attachment-id on-comment))
+            (map attachment-id for-comment))
+      (test "listings leave out the data" '(#f #f) (map attachment-data for-issue))
+      (test "a comment's attachments are loaded with the issue"
+            (list (attachment-id on-comment))
+            (map attachment-id (comment-attachments (car (issue-comments (get-issue issue-id))))))))
+  (test "an issue without attachments lists none" '()
+        (list-attachments-for-issue "no-such-issue")))
 
 (test-group "delete-attachment"
-  (let* ((content "Content to be deleted")
-         (temp-file (create-temp-file content "delete-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (saved (save-attachment att))
-                 (id (attachment-id att)))
-            (test "delete returns #t" #t (delete-attachment id))
-            (test "attachment removed" #f (get-attachment id))
-            (test "delete non-existent returns #f" #f (delete-attachment "no-such-id")))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
-
-;; -- list-attachments-for-comment -----------------------------------------
-
-(test-group "list-attachments-for-comment"
   (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-    ;; Create multiple attachments for the same comment
-    (let* ((content1 "First file content")
-           (content2 "Second file content")
-           (temp-file1 (create-temp-file content1 "first.txt"))
-           (temp-file2 (create-temp-file content2 "second.txt")))
-      (dynamic-wind
-        (lambda () #f)
-        (lambda ()
-          (let* ((att1 (save-attachment (file->attachment temp-file1 comment-id)))
-                 (att2 (save-attachment (file->attachment temp-file2 comment-id)))
-                 (attachments (list-attachments-for-comment comment-id)))
-            (test "returns list" #t (list? attachments))
-            (test "has 2 attachments" 2 (length attachments))
-            (test "contains first attachment" #t
-                  (any (lambda (a) (string=? (car a) (attachment-id att1))) attachments))
-            (test "contains second attachment" #t
-                  (any (lambda (a) (string=? (car a) (attachment-id att2))) attachments))
-            (test "sorted by filename" #t
-                  (let ((fnames (map caddr attachments)))
-                    (string<=? (car fnames) (cadr fnames))))))
-        (lambda ()
-          (when (file-exists? temp-file1) (delete-file temp-file1))
-          (when (file-exists? temp-file2) (delete-file temp-file2)))))
-    ;; Test empty list
-    (let-values (((issue-id2 comment-id2) (make-test-issue-with-comment)))
-      (test "empty comment returns empty list" '() (list-attachments-for-comment comment-id2)))))
+    (let ((id (attachment-id (save-attachment (bytes->attachment issue-id "a" #f "x")))))
+      (test "delete returns #t" #t (delete-attachment id))
+      (test "attachment removed" #f (get-attachment id))
+      (test "delete non-existent returns #f" #f (delete-attachment id)))))
 
-;; -- attachment->file ------------------------------------------------------
+;; -- attachment->file ---------------------------------------------------------
 
 (test-group "attachment->file"
-  (let* ((original-content "This is the original file content that should be preserved exactly.")
-         (temp-file (create-temp-file original-content "roundtrip-test.txt"))
-         (output-dir "/tmp/test-attachment-output"))
-    (dynamic-wind
-      (lambda ()
-        (when (file-exists? output-dir) (delete-file output-dir))
-        (when (directory-exists? output-dir) (delete-directory output-dir #t)))
-      (lambda ()
-        (create-directory output-dir #t)
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (saved (save-attachment att))
-                 (downloaded-path (attachment->file saved output-dir))
-                 (retrieved-content (with-input-from-file downloaded-path read-string)))
-            (test-assert "file created" (file-exists? downloaded-path))
-            (test "filename preserved" "roundtrip-test.txt" (pathname-strip-directory downloaded-path))
-            (test "content matches" original-content retrieved-content))))
-      (lambda ()
-        (when (file-exists? temp-file) (delete-file temp-file))
-        (let ((output-file (make-pathname output-dir "roundtrip-test.txt")))
-          (when (file-exists? output-file) (delete-file output-file))
-          (when (directory-exists? output-dir) (delete-directory output-dir #t)))))))
+  (let ((output-dir (string-append "/tmp/test-attachment-output-" (generate-id))))
+    (create-directory output-dir #t)
+    (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+      (let* ((att (get-attachment
+                   (attachment-id
+                    (save-attachment (bytes->attachment issue-id "bytes.bin" #f all-bytes)))))
+             (path (attachment->file att output-dir)))
+        (test "writes into the directory under the attachment's name"
+              path (make-pathname output-dir "bytes.bin"))
+        (test "the file holds the exact bytes" all-bytes (read-binary-file path))
+        (test "an existing file is not replaced by default" 'error
+              (condition-case (attachment->file att output-dir) (e () 'error)))
+        (test "unless overwrite is given" path
+              (attachment->file att output-dir overwrite: #t))))
+    (delete-directory output-dir #t)))
 
-;; -- get-attachment-size ----------------------------------------------------
+;; -- helpers -----------------------------------------------------------------
 
-(test-group "get-attachment-size"
-  (let* ((content "Size test content - exactly this many bytes")
-         (temp-file (create-temp-file content "size-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
-          (let* ((att (file->attachment temp-file comment-id))
-                 (size (get-attachment-size att)))
-            (test "size is reasonable" #t (and (> size 0) (< size (* 2 (string-length content)))))
-            (test "size reflects content" #t (>= size (string-length content))))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
+(test-group "safe-attachment-filename"
+  (test "plain name kept" "report.pdf" (safe-attachment-filename "report.pdf"))
+  (test "directories removed" "file.txt" (safe-attachment-filename "/a/b/file.txt"))
+  (test "Windows directories removed" "file.txt" (safe-attachment-filename "C:\\x\\file.txt"))
+  (test "quotes and control characters removed" "ab.txt"
+        (safe-attachment-filename "a\"\nb.txt"))
+  (test "dot-dot replaced" "attachment" (safe-attachment-filename ".."))
+  (test "empty replaced" "attachment" (safe-attachment-filename "")))
 
-;; -- error handling --------------------------------------------------------
+(test-group "format-file-size"
+  (test "bytes" "1023 B" (format-file-size 1023))
+  (test "one kilobyte" "1.0 KB" (format-file-size 1024))
+  (test "fractional kilobytes" "1.5 KB" (format-file-size 1536))
+  (test "megabytes" "1.0 MB" (format-file-size (* 1024 1024)))
+  (test "gigabytes" "2.5 GB" (format-file-size (* 5/2 1024 1024 1024))))
 
-(test-group "attachment error handling"
-  ;; Non-existent file
-  (test "file->attachment signals error on missing file" 'error
-        (condition-case (file->attachment "/nonexistent/path/file.txt" "comment-id")
-          (e (exn) 'error)))
+;; -- delete-issue cleanup ------------------------------------------------------
 
-  ;; Non-existent comment
-  (let* ((content "Test content")
-         (temp-file (create-temp-file content "error-test.txt")))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (test "save-attachment signals error on missing comment" 'error
-              (let ((att (file->attachment temp-file "nonexistent-comment-id")))
-                (condition-case (save-attachment att)
-                  (e (exn) 'error)))))
-      (lambda ()
-        (when (file-exists? temp-file)
-          (delete-file temp-file))))))
+(test-group "delete-issue removes what belongs to the issue"
+  (let-values (((issue-id comment-id) (make-test-issue-with-comment)))
+    (save-attachment (bytes->attachment issue-id "a" #f "x" comment-id: comment-id))
+    (save-attachment (bytes->attachment issue-id "b" #f "y"))
+    (sqlite3:execute (get-db) "INSERT INTO issue_labels VALUES (?, 'lbl')" issue-id)
+    (sqlite3:execute (get-db) "INSERT INTO project_issues VALUES ('prj', ?, 0)" issue-id)
+    (sqlite3:execute (get-db)
+                     "INSERT INTO issue_relations VALUES (?, 'other', ?, 'blocks', 0)"
+                     (generate-id) issue-id)
+    (delete-issue issue-id)
+    (let ((count (lambda (sql) (sqlite3:first-result (get-db) sql issue-id))))
+    (test "no attachments left" 0 (count "SELECT count(*) FROM attachments WHERE issue_id = ?"))
+    (test "no comments left" 0 (count "SELECT count(*) FROM comments WHERE issue_id = ?"))
+    (test "no labels left" 0 (count "SELECT count(*) FROM issue_labels WHERE issue_id = ?"))
+    (test "no project links left" 0
+          (count "SELECT count(*) FROM project_issues WHERE issue_id = ?"))
+    (test "no relations left" 0
+          (count "SELECT count(*) FROM issue_relations WHERE target_id = ?"))
+    (test "the issue is gone" #f (get-issue issue-id)))))
 
 (test-end "attachment-management")
+
+;;; --------------------------------------------------------------------------
+;;; multipart/form-data parsing
+;;; --------------------------------------------------------------------------
+
+(test-begin "multipart-form")
+
+(define (crlf . lines) (string-intersperse lines "\r\n"))
+
+(define (multipart-error thunk)
+  (condition-case (begin (thunk) #f)
+    (e (exn) ((condition-property-accessor 'exn 'message) e))))
+
+(let* ((binary (list->string (map integer->char '(0 13 10 45 45 120 255))))
+       (body (crlf "preamble to skip"
+                   "--b"
+                   "Content-Disposition: form-data; name=\"title\""
+                   ""
+                   "Hello"
+                   "--b"
+                   "content-disposition: form-data; name=\"file\"; filename=\"a \\\"q\\\".bin\""
+                   "Content-Type: application/octet-stream"
+                   ""
+                   binary
+                   "--b"
+                   "Content-Disposition: form-data; name=\"empty\"; filename=\"\""
+                   "Content-Type: application/octet-stream"
+                   ""
+                   ""
+                   "--b--"
+                   ""))
+       (parts (parse-multipart-body body "b")))
+  (test "every part is read" 3 (length parts))
+  (test "an ordinary field" "Hello" (multipart-field parts "title"))
+  (test "a file is not an ordinary field" #f (multipart-field parts "file"))
+  (test "a file's name, with escaped quotes" "a \"q\".bin"
+        (multipart-part-filename (multipart-file parts "file")))
+  (test "a file's content type" "application/octet-stream"
+        (multipart-part-content-type (multipart-file parts "file")))
+  (test "binary content, including CRLF and dashes, is kept" binary
+        (multipart-part-data (multipart-file parts "file")))
+  (test "a file input left empty counts as no file" #f (multipart-file parts "empty"))
+  (test "an unknown field is #f" #f (multipart-field parts "missing")))
+
+(test "a body with no parts" '() (parse-multipart-body "--b--\r\n" "b"))
+
+(test "a body without the boundary is malformed" "malformed-multipart"
+      (multipart-error (lambda () (parse-multipart-body "just text" "b"))))
+(test "a body without its closing boundary is malformed" "malformed-multipart"
+      (multipart-error
+       (lambda ()
+         (parse-multipart-body
+          (crlf "--b" "Content-Disposition: form-data; name=\"x\"" "" "value") "b"))))
+(test "a part without a field name is malformed" "malformed-multipart"
+      (multipart-error
+       (lambda ()
+         (parse-multipart-body (crlf "--b" "Content-Disposition: form-data" "" "v" "--b--") "b"))))
+(test "a body over the length limit is refused unread" "multipart-too-large"
+      (multipart-error
+       (lambda ()
+         (read-multipart-body (open-input-string "--b--") "b" 100 max-length: 10))))
+(test "a body shorter than its length is malformed" "malformed-multipart"
+      (multipart-error
+       (lambda () (read-multipart-body (open-input-string "--b--") "b" 50))))
+
+(test-end "multipart-form")
 
 ;;; --------------------------------------------------------------------------
 ;;; API layer tests
@@ -1100,6 +1130,61 @@
         (car (api:list-issues "invalid-token")))
   (test "get non-existent issue returns error" 'error
         (car (api:get-issue api-test-token "non-existent-id"))))
+
+;; -- Attachment API ----------------------------------------------------------
+
+(define (api-token username)
+  (api:register username (string-append username "@example.com") "pass123")
+  (alist-ref 'id (cadr (api:login username "pass123" (* 60 60 24)))))
+
+(test-group "attachment API"
+  (let* ((owner api-test-token)
+         (other (api-token "att-other"))
+         (admin (api-token "att-admin"))
+         (iid (alist-ref 'id (cadr (api:create-issue owner '((title . "Attach") (status . "open"))))))
+         (cid (cadr (api:comment-issue owner iid "tester" "with a file")))
+         (upload (lambda (token name . comment)
+                   (apply api:upload-attachment token iid name #f
+                          (base64-encode all-bytes) comment))))
+    (assign-role-to-user (user-id (get-user "att-admin")) "admin")
+    (let* ((on-issue (upload owner "issue.bin"))
+           (on-comment (upload owner "comment.txt" cid))
+           (meta (cadr on-issue)))
+      (test "upload returns the metadata" 'attachment (car on-issue))
+      (test "uploaded size" 256 (alist-ref 'size meta))
+      (test "the uploader is the caller" (user-id (get-user "testuser"))
+            (alist-ref 'uploader-id meta))
+      (test "metadata never carries the data" #f (assq 'data meta))
+      (test "a comment upload names the comment" cid
+            (alist-ref 'comment-id (cadr on-comment)))
+      (test "the issue lists both" 2
+            (length (cadr (api:issue-attachments owner iid))))
+      (test "the comment lists one" 1
+            (length (cadr (api:comment-attachments owner cid))))
+      (test "attachment-info returns metadata" "issue.bin"
+            (alist-ref 'filename (cadr (api:attachment-info owner (alist-ref 'id meta)))))
+      (let ((content (api:attachment-content owner (alist-ref 'id meta))))
+        (test "attachment-content returns the bytes" all-bytes
+              (blob->string (caddr content))))
+      (test "get-attachment includes base64 data" (base64-encode all-bytes)
+            (alist-ref 'data (cadr (api:get-attachment owner (alist-ref 'id meta)))))
+      (test "comments in the issue carry their attachments" 1
+            (length (alist-ref 'attachments
+                               (car (alist-ref 'comments (cadr (api:get-issue owner iid)))))))
+      (test "another user may not delete it" '(error "permission-denied")
+            (api:delete-attachment other (alist-ref 'id meta)))
+      (test "the uploader may" '(ok "deleted")
+            (api:delete-attachment owner (alist-ref 'id meta)))
+      (test "an admin may delete anyone's" '(ok "deleted")
+            (api:delete-attachment admin (alist-ref 'id (cadr on-comment))))
+      (test "a deleted attachment is not found" '(error "attachment-not-found")
+            (api:attachment-info owner (alist-ref 'id meta))))
+    (test "an upload over the limit is refused" '(error "attachment-too-large")
+          (parameterize ((max-attachment-size 100)) (upload owner "big.bin")))
+    (test "an upload to an unknown issue is refused" '(error "issue-not-found")
+          (api:upload-attachment owner "no-such-issue" "a" #f (base64-encode "x")))
+    (test "listing an unknown issue is refused" '(error "issue-not-found")
+          (api:issue-attachments owner "no-such-issue"))))
 
 ;; -- Dispatch ----------------------------------------------------------------
 

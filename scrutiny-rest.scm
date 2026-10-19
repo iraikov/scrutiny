@@ -45,6 +45,7 @@
         (chicken pathname)
         (chicken io)
         (chicken port)
+        (chicken blob)
         (only (chicken tcp) tcp-listen tcp-close)
         srfi-1
         srfi-13
@@ -296,6 +297,16 @@
 (define (success-response data #!optional (status 200))
   (json-response `((success . #t) (data . ,data)) status))
 
+;; The largest request body accepted: an attachment of
+;; (max-attachment-size) bytes, base64 encoded, plus room for the rest of
+;; the JSON.
+(define (max-request-body-size)
+  (+ (* 4 (quotient (+ (max-attachment-size) 2) 3)) 65536))
+
+(define (request-too-large? req)
+  (let ((len (header-value 'content-length (request-headers req))))
+    (and (integer? len) (> len (max-request-body-size)))))
+
 ;; Convert API result to HTTP response
 (define (api-result->response result)
   (let ((json-data (api-result->json result)))
@@ -309,6 +320,7 @@
         (let ((status (cond ((string=? (cadr result) "invalid-session") 401)
                             ((string=? (cadr result) "permission-denied") 403)
                             ((string=? (cadr result) "too-many-requests") 429)
+                            ((string=? (cadr result) "attachment-too-large") 413)
                             ((string-suffix? "not-found" (cadr result)) 404)
                             (else 400))))
           (json-response json-data status))
@@ -405,6 +417,12 @@
            (api-result->response
             (api:create-issue token fields))
            (error-response "Missing required field: fields" 400))))
+
+    (`(GET ("issues" ,id "attachments"))
+     (api-result->response (api:issue-attachments token id)))
+
+    (`(POST ("issues" ,id "attachments"))
+     (upload-attachment-request token id body))
 
     (`(POST ("issues" ,id "comments"))
      (match (list (alist-ref 'author body)
@@ -574,33 +592,57 @@
 ;;; Attachment handlers
 ;;; ============================================================
 
-(define (handle-attachments-request method path-components body token)
+;; The bytes of an attachment, sent as a download.  The file name is the
+;; stored (already safe) one; nosniff stops browsers from rendering, say,
+;; an HTML upload as a page of this site.
+(define (attachment-content-response result)
+  (match result
+    (`(attachment-content ,meta ,data)
+     (list 200
+           (list (list 'content-type
+                       (string->symbol (or (alist-ref 'content-type meta)
+                                           "application/octet-stream")))
+                 (list 'content-disposition
+                       (vector 'attachment
+                               (list (cons 'filename
+                                           (safe-attachment-filename
+                                            (alist-ref 'filename meta))))))
+                 (list 'x-content-type-options "nosniff"))
+           (blob->string data)))
+    (_ (api-result->response result))))
+
+;; POST /issues/:id/attachments -- body {filename, data (base64),
+;; content_type?, comment_id?}.
+(define (upload-attachment-request token issue-id body)
+  (match (list (alist-ref 'filename body) (alist-ref 'data body))
+    (((? string? filename) (? string? data))
+     (api-result->response
+      (api:upload-attachment token issue-id filename
+                             (alist-ref 'content_type body)
+                             data
+                             (alist-ref 'comment_id body))))
+    (_ (error-response "Missing required fields: filename, data" 400))))
+
+(define (handle-attachments-request method path-components query-params body token)
   (match (list method path-components)
-    ;; GET endpoints
     (`(GET ("attachments" ,id))
-     (api-result->response (api:get-attachment token id)))
+     (api-result->response
+      (if (equal? (alist-ref 'include query-params) "data")
+          (api:get-attachment token id)
+          (api:attachment-info token id))))
 
-    ;; POST endpoints
-    (`(POST ("attachments"))
-     (match (list (alist-ref 'comment_id body)
-                  (alist-ref 'filepath body))
-       (((? string? comment-id) (? string? filepath))
-        (api-result->response
-         (api:attach-file token comment-id filepath)))
-       (_ (error-response "Missing required fields: comment_id, filepath" 400))))
+    (`(GET ("attachments" ,id "content"))
+     (attachment-content-response (api:attachment-content token id)))
 
-    (`(POST ("attachments" ,id "download"))
-     (let ((output-path (alist-ref 'output_path body)))
-       (if output-path
-           (api-result->response
-            (api:download-attachment token id output-path))
-           (error-response "Missing required field: output_path" 400))))
-
-    ;; DELETE endpoints
     (`(DELETE ("attachments" ,id))
      (api-result->response (api:delete-attachment token id)))
 
-    ;; Fallback
+    (`(,m ,_) (error-response "Unknown endpoint" 404))))
+
+(define (handle-comments-request method path-components token)
+  (match (list method path-components)
+    (`(GET ("comments" ,id "attachments"))
+     (api-result->response (api:comment-attachments token id)))
     (`(,m ,_) (error-response "Unknown endpoint" 404))))
 
 
@@ -724,7 +766,12 @@
 
               ((attachments)
                (if token
-                   (handle-attachments-request method components body token)
+                   (handle-attachments-request method components query-params body token)
+                   (error-response "Authentication required" 401)))
+
+              ((comments)
+               (if token
+                   (handle-comments-request method components token)
                    (error-response "Authentication required" 401)))
 
               ((admin)
@@ -757,27 +804,36 @@
          (path (uri-common#uri-path uri))
          (path-str (string-join (if (and (pair? path) (eq? (car path) '/)) (cdr path) path) "/"))
          (query-params (uri-common#uri-query uri))
-         (body (read-json-body req))
+         (too-large (request-too-large? req))
+         (body (if too-large '() (read-json-body req)))
          (token (extract-bearer-token req)))
 
     (when (rest-server-debug)
       (fprintf (current-error-port) "~A ~A~%" method path-str))
 
     (let ((result
-           (if (eq? method 'OPTIONS)
+           (cond
+            ;; The body is left unread, so the connection is closed after
+            ;; the reply rather than reused.
+            (too-large (let ((r (error-response "attachment-too-large" 413)))
+                         (list (car r)
+                               (cons (list 'connection '(close)) (cadr r))
+                               (caddr r))))
+            ((eq? method 'OPTIONS)
                ;; CORS preflight
                (list 200
                      (list (list 'access-control-allow-origin "*")
                            (list 'access-control-allow-methods "GET, POST, PUT, DELETE, OPTIONS")
                            (list 'access-control-allow-headers "Content-Type, Authorization"))
-                     "")
+                     ""))
+            (else
                (condition-case
                 (dispatch-rest-request method path query-params body token)
                 (e (exn)
                    (let ((msg (condition->string e)))
                      (when (rest-server-debug)
                        (printf "Error: ~A~%" msg))
-                     (error-response "Internal server error" 500)))))))
+                     (error-response "Internal server error" 500))))))))
       (send-response code: (car result)
                       headers: (cadr result)
                       body: (caddr result)))))
@@ -787,7 +843,10 @@
 ;;; Server control
 ;;; ============================================================
 
-(define (start-rest-server #!key (port (rest-server-port)) (debug (rest-server-debug)))
+;; max-attachment-size sets the largest attachment, in bytes, that this
+;; server accepts; it defaults to the library's (max-attachment-size).
+(define (start-rest-server #!key (port (rest-server-port)) (debug (rest-server-debug))
+                           (max-attachment-size (max-attachment-size)))
   "Start the REST API server on the specified port."
   (rest-server-port port)
   (rest-server-debug debug)
@@ -809,11 +868,12 @@
      (make-thread
       (lambda ()
         (set! *rest-server-running* #t)
+        (parameterize ((scrutiny-lib#max-attachment-size max-attachment-size))
         (start-server port: port
                       listen: (lambda (port backlog address)
                                 (let ((l (tcp-listen port backlog address)))
                                   (set! *rest-listener* l)
-                                  l))))
+                                  l)))))
       "rest-server")))
 
   (printf "Scrutiny REST API server started on port ~A~%" port)

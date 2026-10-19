@@ -31,6 +31,14 @@
 ;;
 ;; PRAGMA user_version mirrors the latest applied version so that the
 ;; version can be read with the sqlite3 shell alone.
+;;
+;; Migrations may call two SQL functions that SQLite lacks and that this
+;; module defines on every database it migrates:
+;;
+;;   scrutiny_unbase64(text)  the bytes a base64 string encodes, as a BLOB
+;;   scrutiny_sha256(blob)    the SHA-256 of a BLOB, as lowercase hex
+;;
+;; Committed migrations depend on them, so their meaning never changes.
 
 (module schema-migrations
         (
@@ -82,6 +90,7 @@
 
         (import scheme
                 (chicken base)
+                (chicken blob)
                 (chicken condition)
                 (chicken file)
                 (chicken pathname)
@@ -95,6 +104,7 @@
                 matchable
                 message-digest
                 sha2
+                base64
                 sql-null
                 (prefix sqlite3 sqlite3:))
 
@@ -370,6 +380,7 @@
 ;; in-memory database.
 (define (shape-at version)
   (let ((mem (sqlite3:open-database ":memory:")))
+    (register-migration-functions! mem)
     (for-each (lambda (m)
                 (when (<= (migration-version m) version)
                   (execute-script! mem (migration-sql m))))
@@ -383,6 +394,15 @@
 
 
 ;;; Running migrations
+
+;; Define the SQL functions migrations may use (see the module comment).
+(define (register-migration-functions! db)
+  (sqlite3:define-function db "scrutiny_unbase64" 1
+                           (lambda (s) (string->blob (base64-decode s))))
+  (sqlite3:define-function db "scrutiny_sha256" 1
+                           (lambda (b)
+                             (message-digest-blob (sha256-primitive)
+                                                  (if (string? b) (string->blob b) b)))))
 
 ;; sql with its leading whitespace and SQL comments removed.
 (define (skip-blanks sql)
@@ -510,14 +530,17 @@
 ;; Bring db up to the latest embedded migration.  db-file names the
 ;; database file, for backups; when backup is true and there is something
 ;; to apply to a database that already holds data, a backup is taken
-;; first.  report, when given, is called with a one-line message for each
+;; first.  target, when given, stops after that version instead of the
+;; latest, as upgrade tests need.  report, when given, is called with a one-line message for each
 ;; adoption, backup and migration applied to such a database; creating a
 ;; new database is silent.  Returns the version the database is at
 ;; afterwards.  Signals a schema-migration condition when the database is
 ;; newer, edited, dirty, of an unknown unversioned shape, or when a
 ;; migration fails.
-(define (migrate-db! db #!key (db-file #f) (backup #t) (report #f))
+(define (migrate-db! db #!key (db-file #f) (backup #t) (report #f)
+                     (target latest-version))
   (sqlite3:set-busy-handler! db (sqlite3:make-busy-timeout 10000))
+  (register-migration-functions! db)
   (let* ((initial (database-status db))
          (empty?  (status-empty? initial)))
     (define (say . parts)
@@ -541,9 +564,10 @@
         (status-behind (v pending)
           (unless (status-legacy? initial) (backup-first!))
           (for-each (lambda (m)
-                      (apply-migration! db m)
-                      (say "applied migration " (number->string (migration-version m))
-                           " " (migration-description m)))
+                      (when (<= (migration-version m) target)
+                        (apply-migration! db m)
+                        (say "applied migration " (number->string (migration-version m))
+                             " " (migration-description m))))
                     pending)
           (applied-version db))
         (status-ahead (v) (raise-migration-error (version-missing v)))

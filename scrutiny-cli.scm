@@ -11,7 +11,10 @@
 ;;   update <id>           Update an issue
 ;;   comment <id> <text>   Add a comment to an issue
 ;;   delete <id>           Delete an issue
-;;   help                  Show this help message
+;;   attach-file <issue-id> <path> [comment-id]
+;;                         Attach a file to an issue or one of its comments
+;;   issue-attachments <id> List the files attached to an issue
+;;   help                  Show this help message (lists every command)
 
 (import scheme 
         (chicken base)
@@ -142,17 +145,31 @@
   (printf "------------------------+------------------------+------------+----------\n")
   (for-each format-issue-row alist))
 
-(define (format-issue-detail a)
+;; "  bytes.bin (256 B) [id]" lines for a list of attachment alists.
+(define (print-attachment-lines atts indent)
+  (for-each (lambda (att)
+              (printf "~A~A (~A) [~A]\n" indent
+                      (alist-get 'filename att)
+                      (format-file-size (alist-get 'size att))
+                      (alist-get 'id att)))
+            atts))
+
+;; a is the issue alist; atts, the attachments of the issue.
+(define (format-issue-detail a #!optional (atts '()))
   (let ((id (alist-get 'id a))
         (timestamp (alist-get 'timestamp a))
         (fields (alist-get 'fields a))
-        (comments (alist-get 'comments a)))
+        (comments (alist-get 'comments a))
+        (issue-atts (filter (lambda (att) (not (alist-ref 'comment-id att))) atts)))
     (printf "Issue ID: ~A\n" id)
     (printf "Created: ~A\n\n" (format-timestamp timestamp))
     (for-each
      (lambda (field)
        (printf "~A: ~A\n" (car field) (cdr field)))
      fields)
+    (unless (null? issue-atts)
+      (printf "\nAttachments:\n")
+      (print-attachment-lines issue-atts "  "))
     (printf "\nComments:\n")
     (if (or (null? comments) (not (list? comments)))
         (printf "  No comments.\n")
@@ -165,6 +182,8 @@
                         (alist-get 'author c)
                         (format-timestamp (alist-get 'timestamp c))
                         (alist-get 'body c))
+                (printf "     Comment ID: ~A\n" (alist-get 'id c))
+                (print-attachment-lines (or (alist-get 'attachments c) '()) "     File: ")
                 (loop (cdr cs) (+ i 1))))))))
 
 (define (format-project-row a)
@@ -237,7 +256,7 @@
   (let ((id (alist-get 'id a))
         (filename (alist-get 'filename a))
         (content-type (alist-get 'content-type a)))
-    (printf "~A | ~A | ~A\n"
+    (printf "~A | ~A | ~A | ~A\n"
             (string-pad-right (if (> (string-length id) 23)
                                   (string-append (substring id 0 20) "...")
                                   id)
@@ -249,11 +268,12 @@
             (string-pad-right (if (> (string-length content-type) 21)
                                 (string-append (substring content-type 0 18) "...")
                                 content-type)
-                            21))))
+                            21)
+            (format-file-size (alist-get 'size a)))))
 
 (define (format-attachment-table alist)
-  (printf "ID                      | Filename                | Content Type\n")
-  (printf "------------------------+-------------------------+----------------------\n")
+  (printf "ID                      | Filename                 | Content Type          | Size\n")
+  (printf "------------------------+--------------------------+-----------------------+----------\n")
   (for-each format-attachment-row alist))
 
 
@@ -280,7 +300,10 @@
         (let ((result (api:get-issue token id)))
           (cond
            ((api-error? result) (print-api-error result))
-           (else (format-issue-detail (api-data result)))))
+           (else
+            (let ((atts (api:issue-attachments token id)))
+              (format-issue-detail (api-data result)
+                                   (if (api-error? atts) '() (api-data atts)))))))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 
@@ -391,7 +414,7 @@
                (result (api:comment-issue token id author body)))
           (if (api-error? result)
               (print-api-error result)
-              (printf "Comment added to issue: ~A\n" id)))
+              (printf "Comment ~A added to issue ~A\n" (cadr result) id)))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 
@@ -1203,87 +1226,112 @@
 
 
 ;;; Attachment commands
+;;
+;; Each takes its arguments from the command line and prompts only for
+;; those that are missing.
 
-(define (cmd-attach-file)
+;; The n-th argument, or the answer to prompting with label.
+(define (arg-or-prompt args n label)
+  (if (> (length args) n) (list-ref args n) (prompt label)))
+
+(define (with-token proc)
   (let ((token (load-session-token)))
     (if token
-        (let* ((comment-id (prompt "Comment ID"))
-               (filepath (prompt "File path")))
-          (if (not (file-exists? filepath))
-              (printf "File not found: ~A\n" filepath)
-              (let ((result (api:attach-file token comment-id filepath)))
-                (if (api-error? result)
-                    (print-api-error result)
-                    (let ((a (api-data result)))
-                      (printf "File attached successfully.\n")
-                      (printf "  Attachment ID: ~A\n" (alist-get 'id a))
-                      (printf "  Filename: ~A\n" (alist-get 'filename a))
-                      (printf "  Content type: ~A\n" (alist-get 'content-type a))
-                      (printf "  Size: ~A\n"
-                              (format-file-size (get-attachment-size
-                                                 (get-attachment (alist-get 'id a))))))))))
+        (proc token)
         (printf "Not logged in. Please login first with 'login' command.\n"))))
+
+(define (print-attachment a)
+  (printf "  Attachment ID: ~A\n" (alist-get 'id a))
+  (printf "  Issue ID: ~A\n" (alist-get 'issue-id a))
+  (when (alist-ref 'comment-id a)
+    (printf "  Comment ID: ~A\n" (alist-ref 'comment-id a)))
+  (printf "  Filename: ~A\n" (alist-get 'filename a))
+  (printf "  Content type: ~A\n" (alist-get 'content-type a))
+  (printf "  Size: ~A\n" (format-file-size (alist-get 'size a)))
+  (printf "  SHA-256: ~A\n" (alist-get 'sha256 a))
+  (when (alist-ref 'uploader a)
+    (printf "  Added by: ~A\n" (alist-ref 'uploader a)))
+  (printf "  Added: ~A\n" (format-timestamp (alist-get 'created-at a))))
+
+;; attach-file <issue-id> <path> [comment-id]
+(define (cmd-attach-file args)
+  (with-token
+   (lambda (token)
+     (let* ((issue-id (arg-or-prompt args 0 "Issue ID"))
+            (filepath (arg-or-prompt args 1 "File path"))
+            (comment-id (and (> (length args) 2) (list-ref args 2)))
+            (result (if comment-id
+                        (api:attach-file token issue-id filepath comment-id)
+                        (api:attach-file token issue-id filepath))))
+       (if (api-error? result)
+           (print-api-error result)
+           (begin
+             (printf "File attached successfully.\n")
+             (print-attachment (api-data result))))))))
 
 (define (cmd-view-attachment id)
-  (let ((token (load-session-token)))
-    (if token
-        (let ((result (api:get-attachment token id)))
-          (if (api-error? result)
-              (print-api-error result)
-              (let ((a (api-data result)))
-                (printf "Attachment ID: ~A\n" (alist-get 'id a))
-                (printf "Comment ID: ~A\n" (alist-get 'comment-id a))
-                (printf "Filename: ~A\n" (alist-get 'filename a))
-                (printf "Content type: ~A\n" (alist-get 'content-type a))
-                (printf "Size: ~A\n"
-                        (format-file-size (get-attachment-size
-                                           (get-attachment (alist-get 'id a))))))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
+  (with-token
+   (lambda (token)
+     (let ((result (api:attachment-info token id)))
+       (if (api-error? result)
+           (print-api-error result)
+           (print-attachment (api-data result)))))))
 
-(define (cmd-download-attachment)
-  (let ((token (load-session-token)))
-    (if token
-        (let* ((attachment-id (prompt "Attachment ID"))
-               (output-path (prompt "Output path (directory or file)"))
-               (result (api:download-attachment token attachment-id output-path)))
-          (if (api-error? result)
-              (print-api-error result)
-              (printf "Attachment saved to: ~A\n" (cadr result))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
+;; download-attachment <id> [output-path]; the output path defaults to the
+;; current directory, under the attachment's file name.
+(define (cmd-download-attachment args)
+  (with-token
+   (lambda (token)
+     (let* ((attachment-id (arg-or-prompt args 0 "Attachment ID"))
+            (output-path (if (> (length args) 1) (list-ref args 1) "."))
+            (result (api:download-attachment token attachment-id output-path)))
+       (if (api-error? result)
+           (print-api-error result)
+           (printf "Attachment saved to: ~A\n" (cadr result)))))))
 
-(define (cmd-comment-attachments)
-  (let ((token (load-session-token)))
-    (if token
-        (let* ((comment-id (prompt "Comment ID"))
-               (result (api:comment-attachments token comment-id)))
-          (if (api-error? result)
-              (print-api-error result)
-              (let ((attachments (api-data result)))
-                (if (null? attachments)
-                    (printf "No attachments found for comment ~A\n" comment-id)
-                    (begin
-                      (printf "Attachments for comment ~A:\n\n" comment-id)
-                      (format-attachment-table attachments))))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
+(define (print-attachment-list result empty-message heading)
+  (if (api-error? result)
+      (print-api-error result)
+      (let ((attachments (api-data result)))
+        (if (null? attachments)
+            (printf "~A\n" empty-message)
+            (begin
+              (printf "~A\n\n" heading)
+              (format-attachment-table attachments))))))
+
+(define (cmd-issue-attachments args)
+  (with-token
+   (lambda (token)
+     (let ((issue-id (arg-or-prompt args 0 "Issue ID")))
+       (print-attachment-list (api:issue-attachments token issue-id)
+                              (format "No attachments found for issue ~A" issue-id)
+                              (format "Attachments for issue ~A:" issue-id))))))
+
+(define (cmd-comment-attachments args)
+  (with-token
+   (lambda (token)
+     (let ((comment-id (arg-or-prompt args 0 "Comment ID")))
+       (print-attachment-list (api:comment-attachments token comment-id)
+                              (format "No attachments found for comment ~A" comment-id)
+                              (format "Attachments for comment ~A:" comment-id))))))
 
 (define (cmd-delete-attachment id)
-  (let ((token (load-session-token)))
-    (if token
-        (let ((result (api:get-attachment token id)))
-          (if (api-error? result)
-              (print-api-error result)
-              (begin
-                (printf "Are you sure you want to delete attachment '~A'? (y/n) "
-                        (alist-get 'filename (api-data result)))
-                (flush-output)
-                (let ((response (read-line)))
-                  (if (string-ci=? response "y")
-                      (let ((r2 (api:delete-attachment token id)))
-                        (if (api-error? r2)
-                            (print-api-error r2)
-                            (printf "Attachment deleted: ~A\n" id)))
-                      (printf "Deletion cancelled.\n"))))))
-        (printf "Not logged in. Please login first with 'login' command.\n"))))
+  (with-token
+   (lambda (token)
+     (let ((result (api:attachment-info token id)))
+       (if (api-error? result)
+           (print-api-error result)
+           (begin
+             (printf "Are you sure you want to delete attachment '~A'? (y/n) "
+                     (alist-get 'filename (api-data result)))
+             (flush-output)
+             (let ((response (read-line)))
+               (if (and (string? response) (string-ci=? (string-trim-both response) "y"))
+                   (let ((r2 (api:delete-attachment token id)))
+                     (if (api-error? r2)
+                         (print-api-error r2)
+                         (printf "Attachment deleted: ~A\n" id)))
+                   (printf "Deletion cancelled.\n")))))))))
 
 
 ;;; Help
@@ -1343,10 +1391,13 @@
   (printf "  remove-relation       Remove a relation by ID\n")
   (printf "  issue-relations <id>  List relations for an issue\n")
   (printf "\nAttachment commands:\n")
-  (printf "  attach-file           Attach a file to a comment\n")
+  (printf "  attach-file <issue-id> <path> [comment-id]\n")
+  (printf "                        Attach a file to an issue or one of its comments\n")
+  (printf "  issue-attachments <id> List the files attached to an issue\n")
+  (printf "  comment-attachments <id> List the files attached to a comment\n")
   (printf "  view-attachment <id>  View attachment details\n")
-  (printf "  download-attachment   Download an attachment to a file\n")
-  (printf "  comment-attachments   List attachments for a comment\n")
+  (printf "  download-attachment <id> [path]\n")
+  (printf "                        Save an attachment (default: current directory)\n")
   (printf "  delete-attachment <id> Delete an attachment\n")
   (printf "\nDatabase commands (file defaults to scrutiny.db):\n")
   (printf "  db-status [file]      Show the schema version and pending migrations\n")
@@ -1522,12 +1573,13 @@
                                    (cmd-issue-relations (car args))))
            
            ;; attachment management
-           ((attach-file)      (cmd-attach-file))
+           ((attach-file)      (cmd-attach-file args))
+           ((issue-attachments) (cmd-issue-attachments args))
            ((view-attachment)  (if (null? args)
                                    (printf "Error: view-attachment requires an attachment ID\n")
                                    (cmd-view-attachment (car args))))
-           ((download-attachment) (cmd-download-attachment))
-           ((comment-attachments) (cmd-comment-attachments))
+           ((download-attachment) (cmd-download-attachment args))
+           ((comment-attachments) (cmd-comment-attachments args))
            ((delete-attachment)  (if (null? args)
                                      (printf "Error: delete-attachment requires an attachment ID\n")
                                      (cmd-delete-attachment (car args))))

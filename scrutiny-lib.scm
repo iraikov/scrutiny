@@ -37,11 +37,14 @@
          
          ;; Attachment operations
          make-attachment attachment?
-         save-attachment get-attachment delete-attachment
-         list-attachments-for-comment get-attachment-metadata
-         file->attachment attachment->file
-         attachment-id attachment-comment-id attachment-filename
-         attachment-content-type attachment-data
+         bytes->attachment file->attachment attachment->file
+         save-attachment get-attachment get-attachment-metadata delete-attachment
+         list-attachments-for-issue list-attachments-for-comment
+         attachment-id attachment-issue-id attachment-comment-id
+         attachment-filename attachment-content-type attachment-size
+         attachment-sha256 attachment-uploader-id attachment-created-at
+         attachment-data
+         max-attachment-size safe-attachment-filename
          guess-content-type get-attachment-size
          format-file-size
          
@@ -80,12 +83,14 @@
         
 (import scheme (chicken base) (chicken string) (chicken format)
         (chicken time) (chicken port) (chicken random)
-        (chicken file) (chicken pathname) (chicken io)
+        (chicken file) (chicken pathname) (chicken io) (chicken blob)
         datatype json
-        (prefix (only srfi-1 fold any every) list.)
+        (prefix (only srfi-1 fold any every filter) list.)
         srfi-13
         srfi-69
         base64
+        message-digest
+        sha2
         sql-null
         (prefix sqlite3 sqlite3:)
         (only schema-migrations migrate-db!)
@@ -124,15 +129,22 @@
   (attachments comment-attachments) 
   )
 
-;; Attachment record
-;; Files are stored as base64-encoded strings in the database
+;; Attachment record.  An attachment is a file of an issue, attached to
+;; the issue itself (comment-id #f) or to one of its comments.  data is a
+;; blob of the file's bytes, or #f in records read without it.
 (define-record-type attachment
-  (make-attachment id comment-id filename content-type data)
+  (make-attachment id issue-id comment-id filename content-type size sha256
+                   uploader-id created-at data)
   attachment?
   (id           attachment-id)
+  (issue-id     attachment-issue-id)
   (comment-id   attachment-comment-id)
   (filename     attachment-filename)
   (content-type attachment-content-type)
+  (size         attachment-size)
+  (sha256       attachment-sha256)
+  (uploader-id  attachment-uploader-id)
+  (created-at   attachment-created-at)
   (data         attachment-data)
   )
 
@@ -155,11 +167,20 @@
   (FieldFile)
   )
 
+;; A new identifier: the current time in seconds and 48 random bits from
+;; the operating system, e.g. "1792367927-9ac2760064a0".  The random part
+;; keeps identifiers made in the same second, in the same or in different
+;; processes, apart.
 (define (generate-id)
-  (string-append 
-   (number->string (current-seconds)) 
-   "-" 
-   (number->string (pseudo-random-integer 1000000))))
+  (let ((bytes (random-bytes (make-blob 6))))
+    (string-append
+     (number->string (current-seconds))
+     "-"
+     (apply string-append
+            (map (lambda (i)
+                   (let ((h (number->string (char->integer (string-ref (blob->string bytes) i)) 16)))
+                     (if (= (string-length h) 1) (string-append "0" h) h)))
+                 '(0 1 2 3 4 5))))))
 
 
 (define (alist-extend k v lst #!key (cmp eqv?) (extend cons) (initial list))
@@ -377,9 +398,23 @@
         #f)))
   )
 
+;; Delete an issue together with everything that belongs to it: its
+;; attachments, comments, labels, relations and project links.
 (define (delete-issue id)
   (ensure-db)
-  (sqlite3:execute (*db*) "DELETE FROM issues WHERE id = ?" id))
+  (sqlite3:with-transaction
+   (*db*)
+   (lambda ()
+     (for-each (lambda (sql) (sqlite3:execute (*db*) sql id))
+               '("DELETE FROM attachments WHERE issue_id = ?"
+                 "DELETE FROM comments WHERE issue_id = ?"
+                 "DELETE FROM issue_labels WHERE issue_id = ?"
+                 "DELETE FROM project_issues WHERE issue_id = ?"
+                 "DELETE FROM issues WHERE id = ?"))
+     (sqlite3:execute (*db*)
+                      "DELETE FROM issue_relations WHERE source_id = ? OR target_id = ?"
+                      id id)
+     #t)))
 
 (define (list-issues . rest)
   (let-optionals rest ((db-file #f))
@@ -409,7 +444,9 @@
          (author (comment-author comment))
          (timestamp (comment-timestamp comment))
          (body (comment-body comment))
-         (attachments (attachments->json (comment-attachments comment)))
+         ;; comments.attachments is a legacy column; attachments live in
+         ;; the attachments table.
+         (attachments "[]")
          ;; '() is not a valid sqlite3 bind value (blob/number/boolean/
          ;; string/sql-null only) -- (sql-null) is, and unlike "" it
          ;; actually satisfies get-comments-for-issue's
@@ -438,7 +475,7 @@
             (author (cadr row))
             (timestamp (caddr row))
             (body (cadddr row))
-            (attachments (json->attachments (car (cddddr row))))
+            (attachments (list-attachments-for-comment id))
             (replies (get-replies-for-comment id)))
        (make-comment id author timestamp body replies attachments)))
    (*db*) "SELECT id, author, timestamp, body, attachments
@@ -455,7 +492,7 @@
             (author (cadr row))
             (timestamp (caddr row))
             (body (cadddr row))
-            (attachments (json->attachments (car (cddddr row))))
+            (attachments (list-attachments-for-comment id))
             (replies (get-replies-for-comment id)))
        (make-comment id author timestamp body replies attachments)))
    (*db*) "SELECT id, author, timestamp, body, attachments
@@ -525,165 +562,186 @@
         (cdr type)
         "application/octet-stream")))
 
-;; Read a file and create an attachment record
-(define (file->attachment filepath comment-id #!optional (attachment-id #f))
-  (unless (file-exists? filepath)
+;; The largest attachment, in bytes, that save-attachment accepts.
+(define max-attachment-size (make-parameter (* 10 1024 1024)))
+
+;; Signal an error whose message is tag (e.g. "attachment-too-large"), so
+;; that the API layer reports it as (error tag).
+(define (attachment-error location tag . args)
+  (apply error location tag args))
+
+(define (null->false x) (if (sql-null? x) #f x))
+(define (false->null x) (or x (sql-null)))
+
+;; A file name that is safe to store and to offer in a download: no
+;; directory part, no control characters, quotes or slashes, and never
+;; empty, "." or "..".
+(define (safe-attachment-filename name)
+  (let* ((base (pathname-strip-directory (string-translate name "\\" "/")))
+         (clean (list->string
+                 (list.filter (lambda (c)
+                                (and (char>=? c #\space)
+                                     (not (char=? c #\delete))
+                                     (not (memv c '(#\" #\/ #\\)))))
+                              (string->list base))))
+         (trimmed (string-trim-both clean)))
+    (if (or (string-null? trimmed) (member trimmed '("." "..")))
+        "attachment"
+        trimmed)))
+
+(define (bytes-sha256 bytes)
+  (message-digest-blob (sha256-primitive) bytes))
+
+;; Make an attachment of issue-id holding bytes (a blob or a string).
+;; When comment-id is given the file belongs to that comment of the
+;; issue; uploader-id names the user adding it.
+(define (bytes->attachment issue-id filename content-type bytes
+                           #!key (comment-id #f) (uploader-id #f) (id #f))
+  (let ((data (if (string? bytes) (string->blob bytes) bytes))
+        (name (safe-attachment-filename filename)))
+    (make-attachment (or id (generate-id))
+                     issue-id
+                     comment-id
+                     name
+                     (or content-type (guess-content-type name))
+                     (blob-size data)
+                     (bytes-sha256 data)
+                     uploader-id
+                     (current-seconds)
+                     data)))
+
+;; Read the file at filepath into an attachment of issue-id.
+(define (file->attachment filepath issue-id
+                          #!key (comment-id #f) (uploader-id #f) (id #f))
+  (unless (and (file-exists? filepath) (not (directory-exists? filepath)))
     (error 'file->attachment "File not found" filepath))
+  (let ((bytes (call-with-input-file filepath
+                 (lambda (port) (or (read-string #f port) ""))
+                 #:binary)))
+    (bytes->attachment issue-id filepath #f bytes
+                       comment-id: comment-id uploader-id: uploader-id id: id)))
 
-  (let* ((filename (pathname-strip-directory filepath))
-         (content-type (guess-content-type filename))
-         (data (with-input-from-file filepath
-                 (lambda ()
-                   ;; Read binary data and encode as base64
-                   (let ((port (current-input-port))
-                         (chunks '()))
-                     (let loop ((chunk (read-string 4096 port)))
-                       (if (eof-object? chunk)
-                           (base64-encode (string-concatenate (reverse chunks)))
-                           (begin
-                             (set! chunks (cons chunk chunks))
-                             (loop (read-string 4096 port)))))))))
-         (id (or attachment-id (generate-id))))
-    (make-attachment id comment-id filename content-type data)))
+(define (row-exists? sql . args)
+  (not (null? (apply sqlite3:map-row (lambda (val) val) (*db*) sql args))))
 
-;; Save an attachment to the database
-(define (save-attachment attachment)
+;; Store a new attachment.  The issue must exist and, when the attachment
+;; names a comment, that comment must belong to the issue.  Files larger
+;; than (max-attachment-size) are refused.
+(define (save-attachment att)
   (ensure-db)
-  (let ((db (*db*)))
-    (unless db
-      (error 'save-attachment "Database not initialized"))
+  (unless (row-exists? "SELECT 1 FROM issues WHERE id = ?" (attachment-issue-id att))
+    (attachment-error 'save-attachment "issue-not-found" (attachment-issue-id att)))
+  (when (and (attachment-comment-id att)
+             (not (row-exists? "SELECT 1 FROM comments WHERE id = ? AND issue_id = ?"
+                               (attachment-comment-id att) (attachment-issue-id att))))
+    (attachment-error 'save-attachment "comment-not-found" (attachment-comment-id att)))
+  (when (> (attachment-size att) (max-attachment-size))
+    (attachment-error 'save-attachment "attachment-too-large"
+                      (attachment-size att) (max-attachment-size)))
+  (sqlite3:execute (*db*) "
+    INSERT INTO attachments
+      (id, issue_id, comment_id, filename, content_type, size, sha256,
+       uploader_id, created_at, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    (attachment-id att)
+    (attachment-issue-id att)
+    (false->null (attachment-comment-id att))
+    (attachment-filename att)
+    (attachment-content-type att)
+    (attachment-size att)
+    (attachment-sha256 att)
+    (false->null (attachment-uploader-id att))
+    (attachment-created-at att)
+    (attachment-data att))
+  att)
 
-    ;; Ensure the comment exists
-    (let ((comment-exists
-           (not (null? (sqlite3:map-row
-                        (lambda (val) val)
-                        db "SELECT 1 FROM comments WHERE id = ?"
-                        (attachment-comment-id attachment))))))
+(define attachment-metadata-columns
+  "id, issue_id, comment_id, filename, content_type, size, sha256, uploader_id, created_at")
 
-      (unless comment-exists
-        (error 'save-attachment "Comment not found"
-               (attachment-comment-id attachment)))
+;; An attachment record from a row of attachment-metadata-columns,
+;; followed by data when present.
+(define (row->attachment id issue-id comment-id filename content-type size sha256
+                         uploader-id created-at #!optional (data #f))
+  (make-attachment id issue-id (null->false comment-id) filename content-type
+                   size sha256 (null->false uploader-id) created-at data))
 
-      ;; Insert or replace the attachment
-      (sqlite3:execute db "
-        INSERT OR REPLACE INTO attachments
-        (id, comment_id, filename, content_type, data)
-        VALUES (?, ?, ?, ?, ?)"
-        (attachment-id attachment)
-        (attachment-comment-id attachment)
-        (attachment-filename attachment)
-        (attachment-content-type attachment)
-        (attachment-data attachment))
+(define (first-or-false rows) (if (null? rows) #f (car rows)))
 
-      attachment)))
-
-;; Retrieve an attachment from the database
-(define (get-attachment attachment-id)
+;; The attachment with the given id, including its data, or #f.
+(define (get-attachment id)
   (ensure-db)
-  (let ((db (*db*)))
-    (unless db
-      (error 'get-attachment "Database not initialized"))
+  (first-or-false
+   (sqlite3:map-row row->attachment (*db*)
+                    (string-append "SELECT " attachment-metadata-columns
+                                   ", data FROM attachments WHERE id = ?")
+                    id)))
 
-    (let ((rows (sqlite3:map-row
-                 (lambda (id comment-id filename content-type data)
-                   (make-attachment id comment-id filename content-type data))
-                 db "
-                 SELECT id, comment_id, filename, content_type, data
-                 FROM attachments
-                 WHERE id = ?"
-                 attachment-id)))
-      (if (null? rows)
-          #f
-          (car rows)))))
-
-;; Get attachment metadata without the data (for listing)
-(define (get-attachment-metadata attachment-id)
+;; The attachment with the given id without its data, or #f.
+(define (get-attachment-metadata id)
   (ensure-db)
-  (let ((db (*db*)))
-    (unless db
-      (error 'get-attachment-metadata "Database not initialized"))
+  (first-or-false
+   (sqlite3:map-row row->attachment (*db*)
+                    (string-append "SELECT " attachment-metadata-columns
+                                   " FROM attachments WHERE id = ?")
+                    id)))
 
-    (let ((rows (sqlite3:map-row
-                 (lambda (id comment-id filename content-type)
-                   (list id comment-id filename content-type))
-                 db "
-                 SELECT id, comment_id, filename, content_type
-                 FROM attachments
-                 WHERE id = ?"
-                 attachment-id)))
-      (if (null? rows)
-          #f
-          (car rows)))))
-
-;; Delete an attachment from the database
-(define (delete-attachment attachment-id)
+;; Delete the attachment with the given id; #t when it existed.
+(define (delete-attachment id)
   (ensure-db)
-  (let ((db (*db*)))
-    (unless db
-      (error 'delete-attachment "Database not initialized"))
+  (and (row-exists? "SELECT 1 FROM attachments WHERE id = ?" id)
+       (begin
+         (sqlite3:execute (*db*) "DELETE FROM attachments WHERE id = ?" id)
+         #t)))
 
-    (let ((attachment (get-attachment attachment-id)))
-      (if attachment
-          (begin
-            (sqlite3:execute db "
-              DELETE FROM attachments
-              WHERE id = ?"
-              attachment-id)
-            #t)
-          #f))))
+;; Every attachment of an issue, on the issue itself or on one of its
+;; comments, oldest first, without data.
+(define (list-attachments-for-issue issue-id)
+  (ensure-db)
+  (sqlite3:map-row row->attachment (*db*)
+                   (string-append "SELECT " attachment-metadata-columns
+                                  " FROM attachments WHERE issue_id = ?"
+                                  " ORDER BY created_at, filename")
+                   issue-id))
 
-;; List all attachments for a comment
+;; The attachments of one comment, oldest first, without data.
 (define (list-attachments-for-comment comment-id)
   (ensure-db)
-  (let ((db (*db*)))
-    (unless db
-      (error 'list-attachments-for-comment "Database not initialized"))
+  (sqlite3:map-row row->attachment (*db*)
+                   (string-append "SELECT " attachment-metadata-columns
+                                  " FROM attachments WHERE comment_id = ?"
+                                  " ORDER BY created_at, filename")
+                   comment-id))
 
-    (sqlite3:map-row
-     (lambda (id cid filename content-type)
-       (list id cid filename content-type))
-     db "
-     SELECT id, comment_id, filename, content_type
-     FROM attachments
-     WHERE comment_id = ?
-     ORDER BY filename"
-     comment-id)))
-
-;; Write attachment data to a file
-(define (attachment->file attachment output-path)
-  (let* ((data (attachment-data attachment))
-         (decoded (base64-decode data))
-         (full-path (if (directory-exists? output-path)
-                        (make-pathname output-path (attachment-filename attachment))
-                        output-path)))
-
-    ;; Ensure directory exists
+;; Write the data of att (which must include it) to output-path.  When
+;; output-path is a directory the file is named after the attachment.  An
+;; existing file is replaced only when overwrite is true.  Returns the
+;; path written.
+(define (attachment->file att output-path #!key (overwrite #f))
+  (let ((full-path (if (directory-exists? output-path)
+                       (make-pathname output-path
+                                      (safe-attachment-filename (attachment-filename att)))
+                       output-path)))
+    (when (and (file-exists? full-path) (not overwrite))
+      (error 'attachment->file "file-exists" full-path))
     (let ((dir (pathname-directory full-path)))
-      (when dir
-        (create-directory dir #t)))
-
-    ;; Write decoded data
-    (with-output-to-file full-path
-      (lambda ()
-        (write-string decoded)))
-
+      (when dir (create-directory dir #t)))
+    (call-with-output-file full-path
+      (lambda (port) (write-string (blob->string (attachment-data att)) #f port))
+      #:binary)
     full-path))
 
-;; Get the decoded size of an attachment in bytes
-(define (get-attachment-size attachment)
-  (let ((data (attachment-data attachment)))
-    (inexact->exact
-      (floor (* 0.75 (string-length data))))))
+(define (get-attachment-size att)
+  (attachment-size att))
 
-;; Format file size for human-readable display
+;; A size in bytes for people to read: "512 B", "1.5 KB", "3.0 MB".
 (define (format-file-size bytes)
-  (cond ((< bytes 1024)
-         (format "~A B" bytes))
-        ((< bytes (* 1024 1024))
-         (format "~,1f KB" (/ bytes 1024.0)))
-        ((< bytes (* 1024 1024 1024))
-         (format "~,1f MB" (/ bytes (* 1024.0 1024.0))))
-        (else
-         (format "~,1f GB" (/ bytes (* 1024.0 1024.0 1024.0))))))
+  (define (one-decimal x unit)
+    (let ((tenths (inexact->exact (round (* x 10)))))
+      (string-append (number->string (quotient tenths 10)) "."
+                     (number->string (remainder tenths 10)) " " unit)))
+  (cond ((< bytes 1024) (string-append (number->string bytes) " B"))
+        ((< bytes (* 1024 1024)) (one-decimal (/ bytes 1024) "KB"))
+        ((< bytes (* 1024 1024 1024)) (one-decimal (/ bytes (* 1024 1024)) "MB"))
+        (else (one-decimal (/ bytes (* 1024 1024 1024)) "GB"))))
 
 )

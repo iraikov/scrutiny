@@ -9,7 +9,7 @@
 
  ; A list of eggs scrutiny depends on.
  (dependencies srfi-1 srfi-13 srfi-18 srfi-69
-               datatype crypt sha2 base64 pbkdf2
+               datatype crypt message-digest sha2 base64 pbkdf2
                sqlite3 sql-null json openssl
                spiffy intarweb uri-common
                sxml-transforms awful http-session spiffy-cookies
@@ -24,7 +24,8 @@
                         (source-dependencies
                          "migrations/0001_baseline.sql"
                          "migrations/0002_project_repository_and_attachments.sql"
-                         "migrations/0003_reset_attempts.sql"))
+                         "migrations/0003_reset_attempts.sql"
+                         "migrations/0004_attachment_storage.sql"))
              (extension scrutiny-lib (csc-options "-O3" "-d1")
                         (component-dependencies
                          "schema-migrations"
@@ -71,10 +72,12 @@
                           (component-dependencies
                            "scrutiny-api"
                            "scrutiny-lib"))
+               (extension multipart-form (csc-options "-O3" "-d1"))
                (extension scrutiny-web (csc-options "-O3" "-d1")
                           (component-dependencies
                            "scrutiny-api"
-                           "scrutiny-lib"))
+                           "scrutiny-lib"
+                           "multipart-form"))
                (program scrutiny
                        (source "scrutiny-cli.scm")
                         (component-dependencies

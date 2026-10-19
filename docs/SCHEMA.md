@@ -73,6 +73,20 @@ differences from version 1.
 project repository columns and rebuilds `attachments` with its current
 constraints, so a database from just before versioning matches version 2.
 
+## SQL functions available to migrations
+
+SQLite has no base64 or SHA-256 functions, so the migration runner defines
+two on every database it migrates:
+
+| Function | Result |
+|---|---|
+| `scrutiny_unbase64(text)` | The bytes a base64 string encodes, as a BLOB. |
+| `scrutiny_sha256(blob)` | The SHA-256 digest of a BLOB, as lowercase hex. |
+
+Committed migrations use them (`0004` converts attachment data with
+both), so they never change meaning. A new function may be added for a
+new migration; an existing one is never altered or removed.
+
 ## Commands
 
 Each command takes an optional database file and defaults to
@@ -131,8 +145,10 @@ differ.
 6. **Do not drop data silently.** A copy that cannot keep a row should
    fail, which rolls the migration back. Do not filter the row out.
 7. **Give a migration that changes existing rows an upgrade fixture.** Add
-   `tests/fixtures/<name>.sql` with a small database at the previous
-   version, and a test that migrates it and checks the rows.
+   `tests/fixtures/at_NNNN.sql` with rows as they stood at the previous
+   version, and a test that migrates a new database to that version
+   (`migrate-db!` with `target:`), loads the rows, migrates to the latest
+   version and checks them (see `at_0003.sql`).
    `tests/test-migrations.scm` hard-codes the latest version, so adding a
    migration fails that test until you have made this check and raised
    the number.

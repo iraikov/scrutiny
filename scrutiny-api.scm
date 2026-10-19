@@ -90,9 +90,13 @@
 
          ;; Attachment API
          api:attach-file
+         api:upload-attachment
+         api:issue-attachments
+         api:comment-attachments
+         api:attachment-info
+         api:attachment-content
          api:get-attachment
          api:download-attachment
-         api:comment-attachments
          api:delete-attachment
 
          ;; Dispatch
@@ -107,7 +111,9 @@
         (chicken string)
         (chicken file)
         (chicken pathname)
+        (chicken blob)
         srfi-1
+        base64
         (prefix sqlite3 sqlite3:)
         scrutiny-lib
         auth-interface
@@ -136,7 +142,7 @@
     (timestamp . ,(comment-timestamp c))
     (body . ,(comment-body c))
     (replies . ,(map comment->alist (comment-replies c)))
-    (attachments . ,(comment-attachments c))))
+    (attachments . ,(map attachment->alist (comment-attachments c)))))
 
 (define (project->alist proj)
   `((id . ,(project-id proj))
@@ -160,19 +166,28 @@
     (type . ,(relation-type->string (issue-relation-type rel)))
     (created-timestamp . ,(issue-relation-created-timestamp rel))))
 
+;; An attachment's metadata; never its data, which can be large.
 (define (attachment->alist att)
   `((id . ,(attachment-id att))
+    (issue-id . ,(attachment-issue-id att))
     (comment-id . ,(attachment-comment-id att))
     (filename . ,(attachment-filename att))
     (content-type . ,(attachment-content-type att))
-    (data . ,(attachment-data att))))
+    (size . ,(attachment-size att))
+    (sha256 . ,(attachment-sha256 att))
+    (uploader-id . ,(attachment-uploader-id att))
+    (uploader . ,(let ((usr (and (attachment-uploader-id att)
+                                 (current-auth-provider)
+                                 (get-user (attachment-uploader-id att)))))
+                   (and usr (user-username usr))))
+    (created-at . ,(attachment-created-at att))))
 
-(define (attachment-metadata->alist lst)
-  ;; lst is a (id comment-id filename content-type) list
-  `((id . ,(list-ref lst 0))
-    (comment-id . ,(list-ref lst 1))
-    (filename . ,(list-ref lst 2))
-    (content-type . ,(list-ref lst 3))))
+;; Metadata plus the data, base64 encoded, for clients that take JSON.
+(define (attachment-metadata->alist att)
+  (append (attachment->alist att)
+          (if (attachment-data att)
+              `((data . ,(base64-encode (blob->string (attachment-data att)))))
+              '())))
 
 (define (user->alist usr)
   `((id . ,(user-id usr))
@@ -705,44 +720,101 @@
 ;;; Attachment API
 ;;; ============================================================
 
-(define (api:attach-file token comment-id filepath)
-  (with-api-error-handling
-   (require-session token "comment_issue")
-   (unless (file-exists? filepath)
-     (error "file-not-found"))
-   (let ((att (file->attachment filepath comment-id)))
-     (save-attachment att)
-     `(attachment ,(attachment->alist att)))))
+;; Store an attachment made by make (a procedure of the uploader's id)
+;; and return its metadata.
+(define (save-new-attachment token make)
+  (let* ((usr (require-session token "comment_issue"))
+         (att (make (user-id usr))))
+    (save-attachment att)
+    `(attachment ,(attachment->alist att))))
 
+;; Attach a file sent as base64 data to an issue, or to one of its
+;; comments when comment-id is given.  content-type may be #f, in which
+;; case it is guessed from the file name.
+(define (api:upload-attachment token issue-id filename content-type data-base64
+                               #!optional comment-id)
+  (with-api-error-handling
+   (unless (and (string? filename) (string? data-base64))
+     (error "invalid-attachment"))
+   (save-new-attachment
+    token
+    (lambda (uploader)
+      (bytes->attachment issue-id filename content-type (base64-decode data-base64)
+                         comment-id: comment-id uploader-id: uploader)))))
+
+;; Attach the local file at filepath.  For the CLI, which runs where its
+;; files are; the REST and web front ends never expose this, since there
+;; the path would name a file on the server.
+(define (api:attach-file token issue-id filepath #!optional comment-id)
+  (with-api-error-handling
+   (unless (and (file-exists? filepath) (not (directory-exists? filepath)))
+     (error "file-not-found"))
+   (save-new-attachment
+    token
+    (lambda (uploader)
+      (file->attachment filepath issue-id comment-id: comment-id uploader-id: uploader)))))
+
+(define (api:issue-attachments token issue-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (unless (get-issue issue-id)
+     (error "issue-not-found"))
+   `(attachments ,(map attachment->alist (list-attachments-for-issue issue-id)))))
+
+(define (api:comment-attachments token comment-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   `(attachments ,(map attachment->alist (list-attachments-for-comment comment-id)))))
+
+;; Metadata of one attachment.
+(define (api:attachment-info token attachment-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((att (get-attachment-metadata attachment-id)))
+     (if att
+         `(attachment ,(attachment->alist att))
+         '(error "attachment-not-found")))))
+
+;; Metadata and raw bytes (a blob) of one attachment, for downloads:
+;; (attachment-content metadata-alist blob).
+(define (api:attachment-content token attachment-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (let ((att (get-attachment attachment-id)))
+     (if att
+         `(attachment-content ,(attachment->alist att) ,(attachment-data att))
+         '(error "attachment-not-found")))))
+
+;; Metadata plus base64 data of one attachment.
 (define (api:get-attachment token attachment-id)
   (with-api-error-handling
    (require-session token "view_issue")
    (let ((att (get-attachment attachment-id)))
      (if att
-         `(attachment ,(attachment->alist att))
+         `(attachment ,(attachment-metadata->alist att))
          '(error "attachment-not-found")))))
 
-(define (api:download-attachment token attachment-id output-path)
+;; Write an attachment to the local path output-path (CLI only, like
+;; api:attach-file).
+(define (api:download-attachment token attachment-id output-path #!key (overwrite #f))
   (with-api-error-handling
    (require-session token "view_issue")
    (let ((att (get-attachment attachment-id)))
      (unless att
        (error "attachment-not-found"))
-     (let ((full-path (attachment->file att output-path)))
-       `(ok ,full-path)))))
+     `(ok ,(attachment->file att output-path overwrite: overwrite)))))
 
-(define (api:comment-attachments token comment-id)
-  (with-api-error-handling
-   (require-session token "view_issue")
-   (let ((attachments (list-attachments-for-comment comment-id)))
-     `(attachments ,(map attachment-metadata->alist attachments)))))
-
+;; Delete an attachment.  Its uploader may delete it; anyone else needs
+;; the delete_issue permission.
 (define (api:delete-attachment token attachment-id)
   (with-api-error-handling
-   (require-session token "update_issue")
-   (let ((att (get-attachment attachment-id)))
+   (let* ((usr (require-session token "view_issue"))
+          (att (get-attachment-metadata attachment-id)))
      (unless att
        (error "attachment-not-found"))
+     (unless (or (equal? (attachment-uploader-id att) (user-id usr))
+                 (check-permission usr "delete_issue"))
+       (error "permission-denied"))
      (delete-attachment attachment-id)
      '(ok "deleted"))))
 
@@ -820,6 +892,10 @@
            ((issue-relations)    (apply api:issue-relations args))
            ;; Attachments
            ((attach-file)             (apply api:attach-file args))
+           ((upload-attachment)        (apply api:upload-attachment args))
+           ((issue-attachments)        (apply api:issue-attachments args))
+           ((attachment-info)          (apply api:attachment-info args))
+           ((attachment-content)       (apply api:attachment-content args))
            ((get-attachment)           (apply api:get-attachment args))
            ((download-attachment)      (apply api:download-attachment args))
            ((comment-attachments)      (apply api:comment-attachments args))

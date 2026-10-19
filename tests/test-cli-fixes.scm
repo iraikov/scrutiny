@@ -43,6 +43,7 @@
         (chicken format)
         (chicken time)
         (chicken string)
+        srfi-1
         srfi-13
         test)
 
@@ -89,6 +90,61 @@
     (not (substring-index "permission-denied" out)))
   (test-assert "roles listing includes the admin role"
     (substring-index "admin" out)))
+
+;; Attachments: attach a binary file to an issue and to a comment, see
+;; them in the issue view and the listing, and download one back.
+
+;; The text after marker on the line where it appears in out.
+(define (value-after marker out)
+  (let ((i (substring-index marker out)))
+    (and i
+         (let* ((start (+ i (string-length marker)))
+                (end (or (substring-index "\n" out start) (string-length out))))
+           (string-trim-both (substring out start end))))))
+
+(define all-bytes (list->string (map integer->char (iota 256))))
+(define bytes-file (make-pathname scratch-dir "bytes.bin"))
+(call-with-output-file bytes-file (lambda (p) (display all-bytes p)) #:binary)
+
+(define cli-issue-id
+  (value-after "Issue created with ID:"
+               (run-cli "create" (list "CLI attachments" "about files" "." "Low" "n"))))
+
+(define cli-comment-id
+  (let ((out (run-cli (format "comment ~A \"has a file\"" cli-issue-id) (list "cliadmin"))))
+    (value-after "Comment " out)))
+
+(test-assert "comment prints the new comment's ID"
+  (and cli-comment-id (substring-index "added to issue" cli-comment-id)))
+
+(set! cli-comment-id (car (string-split cli-comment-id " ")))
+
+(let ((out (run-cli (format "attach-file ~A ~A" cli-issue-id bytes-file) '())))
+  (test-assert "attach-file takes its arguments without prompting"
+    (substring-index "File attached successfully" out))
+  (test-assert "and reports the size" (substring-index "Size: 256 B" out)))
+
+(let ((out (run-cli (format "attach-file ~A ~A ~A" cli-issue-id bytes-file cli-comment-id) '())))
+  (test-assert "attach-file can attach to a comment"
+    (substring-index (string-append "Comment ID: " cli-comment-id) out)))
+
+(let ((out (run-cli (format "view ~A" cli-issue-id) '())))
+  (test-assert "the issue view shows comment IDs"
+    (substring-index (string-append "Comment ID: " cli-comment-id) out))
+  (test-assert "and the files"
+    (substring-index "bytes.bin (256 B)" out)))
+
+(let* ((out (run-cli (format "issue-attachments ~A" cli-issue-id) '()))
+       (rows (filter (lambda (l) (substring-index "bytes.bin" l)) (string-split out "\n"))))
+  (test "issue-attachments lists both files" 2 (length rows))
+  (let* ((att-id (string-trim-both (car (string-split (car rows) "|"))))
+         (target (make-pathname scratch-dir "downloaded.bin"))
+         (dl (run-cli (format "download-attachment ~A ~A" att-id target) '())))
+    (test-assert "download-attachment saves the file" (substring-index "saved to" dl))
+    (test "the downloaded file has the exact bytes" all-bytes
+          (call-with-input-file target (lambda (p) (read-string #f p)) #:binary))
+    (test-assert "delete-attachment survives end of input"
+      (substring-index "cancelled" (run-cli (format "delete-attachment ~A" att-id) '())))))
 
 (run-cli "logout" '())
 
