@@ -563,8 +563,8 @@
         (report (apply string-append parts))))
     (define (backup-first!)
       (when (and backup (not empty?))
-        (let ((target (backup-db! db db-file)))
-          (when target (say "backed up " db-file " to " target)))))
+        (let ((bkup-copy (backup-db! db db-file)))
+          (when bkup-copy (say "backed up " db-file " to " bkup-copy)))))
     (cases schema-status initial
       (status-empty ()
         (create-bookkeeping! db))
