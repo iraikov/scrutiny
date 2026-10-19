@@ -187,6 +187,14 @@
          `((success . #t) (stats . ,(sexp->json (cadr result)))))
         ((eq? (car result) 'activity)
          `((success . #t) (activity . ,(sexp->json (cadr result)))))
+        ((eq? (car result) 'notifications)
+         `((success . #t) (notifications . ,(sexp->json (cadr result)))))
+        ((eq? (car result) 'count)
+         `((success . #t) (count . ,(cadr result))))
+        ((eq? (car result) 'watchers)
+         `((success . #t) (watchers . ,(sexp->json (cadr result)))))
+        ((eq? (car result) 'feed-token)
+         `((success . #t) (feed_token . ,(cadr result))))
         ((eq? (car result) 'reset-token)
          `((success . #t) (token . ,(cadr result)) (user . ,(sexp->json (caddr result)))))
         (else
@@ -418,6 +426,15 @@
             (api:create-issue token fields))
            (error-response "Missing required field: fields" 400))))
 
+    (`(PUT ("issues" ,id "watch"))
+     (api-result->response (api:watch-issue token id)))
+
+    (`(DELETE ("issues" ,id "watch"))
+     (api-result->response (api:unwatch-issue token id)))
+
+    (`(GET ("issues" ,id "watchers"))
+     (api-result->response (api:issue-watchers token id)))
+
     (`(GET ("issues" ,id "attachments"))
      (api-result->response (api:issue-attachments token id)))
 
@@ -481,6 +498,12 @@
 
     (`(GET ("projects" "my-issues"))
      (api-result->response (api:my-issues token)))
+
+    (`(PUT ("projects" ,id "watch"))
+     (api-result->response (api:watch-project token id)))
+
+    (`(DELETE ("projects" ,id "watch"))
+     (api-result->response (api:unwatch-project token id)))
 
     (`(GET ("projects" ,id))
      (api-result->response (api:get-project token id)))
@@ -639,6 +662,33 @@
 
     (`(,m ,_) (error-response "Unknown endpoint" 404))))
 
+;; GET /notifications?unread=1&limit=N, GET /notifications/count,
+;; POST /notifications/:id/read, POST /notifications/read-all
+(define (handle-notifications-request method path-components query-params token)
+  (match (list method path-components)
+    (`(GET ("notifications"))
+     (let ((limit (alist-ref 'limit query-params)))
+       (api-result->response
+        (api:notifications token
+                           unread-only: (member (alist-ref 'unread query-params) '("1" "true"))
+                           limit: (and limit (string->number limit))))))
+    (`(GET ("notifications" "count"))
+     (api-result->response (api:unread-count token)))
+    (`(POST ("notifications" "read-all"))
+     (api-result->response (api:mark-all-read token)))
+    (`(POST ("notifications" ,id "read"))
+     (api-result->response (api:mark-notification-read token id)))
+    (`(,m ,_) (error-response "Unknown endpoint" 404))))
+
+;; GET /me/feed-token, POST /me/feed-token (make a new one)
+(define (handle-me-request method path-components token)
+  (match (list method path-components)
+    (`(GET ("me" "feed-token"))
+     (api-result->response (api:feed-token token)))
+    (`(POST ("me" "feed-token"))
+     (api-result->response (api:regenerate-feed-token token)))
+    (`(,m ,_) (error-response "Unknown endpoint" 404))))
+
 (define (handle-comments-request method path-components token)
   (match (list method path-components)
     (`(GET ("comments" ,id "attachments"))
@@ -767,6 +817,16 @@
               ((attachments)
                (if token
                    (handle-attachments-request method components query-params body token)
+                   (error-response "Authentication required" 401)))
+
+              ((notifications)
+               (if token
+                   (handle-notifications-request method components query-params token)
+                   (error-response "Authentication required" 401)))
+
+              ((me)
+               (if token
+                   (handle-me-request method components token)
                    (error-response "Authentication required" 401)))
 
               ((comments)

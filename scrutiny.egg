@@ -13,7 +13,7 @@
                sqlite3 sql-null json openssl
                spiffy intarweb uri-common
                sxml-transforms awful http-session spiffy-cookies
-               matchable
+               matchable yasos
                )
 
  (author "Ivan Raikov")
@@ -25,7 +25,8 @@
                          "migrations/0001_baseline.sql"
                          "migrations/0002_project_repository_and_attachments.sql"
                          "migrations/0003_reset_attempts.sql"
-                         "migrations/0004_attachment_storage.sql"))
+                         "migrations/0004_attachment_storage.sql"
+                         "migrations/0005_notifications.sql"))
              (extension scrutiny-lib (csc-options "-O3" "-d1")
                         (component-dependencies
                          "schema-migrations"
@@ -57,8 +58,12 @@
                           "scrutiny-lib"
                           "label-management"
                           "project-management"))
+               (extension notifications (csc-options "-O3" "-d1")
+                          (component-dependencies
+                           "scrutiny-lib"))
                (extension scrutiny-api (csc-options "-O3" "-d1")
                           (component-dependencies
+                           "notifications"
                            "scrutiny-lib"
                            "auth-interface"
                            "session-interface"

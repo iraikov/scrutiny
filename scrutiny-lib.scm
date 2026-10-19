@@ -31,9 +31,11 @@
          
          ;; Issue CRUD operations
          save-issue get-issue delete-issue list-issues
+         set-issue-creator! issue-creator
          
          ;; Comment operations
          save-comment get-comments-for-issue get-replies-for-comment
+         set-comment-author-id! comment-author-id
          
          ;; Attachment operations
          make-attachment attachment?
@@ -363,9 +365,12 @@
   (let* ((id (issue-id issue))
          (timestamp (issue-timestamp issue))
          (fields (fields->json (issue-fields issue))))
+    ;; An upsert rather than INSERT OR REPLACE, which would delete the row
+    ;; and lose the columns this does not write, such as created_by.
     (sqlite3:execute (*db*) "
-      INSERT OR REPLACE INTO issues (id, timestamp, fields)
-      VALUES (?, ?, ?)" 
+      INSERT INTO issues (id, timestamp, fields) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET timestamp = excluded.timestamp,
+                                    fields = excluded.fields"
       id timestamp fields)
     
     ;; Save comments
@@ -398,8 +403,34 @@
         #f)))
   )
 
+;; Record user-id as the creator of the issue with the given id.
+(define (set-issue-creator! id user-id)
+  (ensure-db)
+  (sqlite3:execute (*db*) "UPDATE issues SET created_by = ? WHERE id = ?" user-id id))
+
+;; The id of the user who created the issue, or #f when unknown.
+(define (issue-creator id)
+  (ensure-db)
+  (let ((rows (sqlite3:map-row (lambda (v) v) (*db*)
+                               "SELECT created_by FROM issues WHERE id = ?" id)))
+    (and (pair? rows) (not (sql-null? (car rows))) (car rows))))
+
+;; Record user-id as the author of the comment with the given id.
+(define (set-comment-author-id! id user-id)
+  (ensure-db)
+  (sqlite3:execute (*db*) "UPDATE comments SET author_id = ? WHERE id = ?" user-id id))
+
+;; The id of the user who wrote the comment, or #f when unknown.
+(define (comment-author-id id)
+  (ensure-db)
+  (let ((rows (sqlite3:map-row (lambda (v) v) (*db*)
+                               "SELECT author_id FROM comments WHERE id = ?" id)))
+    (and (pair? rows) (not (sql-null? (car rows))) (car rows))))
+
 ;; Delete an issue together with everything that belongs to it: its
-;; attachments, comments, labels, relations and project links.
+;; attachments, comments, labels, relations, project links and watchers.
+;; Its events and notifications are kept, so people can still read what
+;; happened to it.
 (define (delete-issue id)
   (ensure-db)
   (sqlite3:with-transaction
@@ -410,6 +441,7 @@
                  "DELETE FROM comments WHERE issue_id = ?"
                  "DELETE FROM issue_labels WHERE issue_id = ?"
                  "DELETE FROM project_issues WHERE issue_id = ?"
+                 "DELETE FROM issue_watchers WHERE issue_id = ?"
                  "DELETE FROM issues WHERE id = ?"))
      (sqlite3:execute (*db*)
                       "DELETE FROM issue_relations WHERE source_id = ? OR target_id = ?"
@@ -456,10 +488,15 @@
          (parent-id (if (null? (comment-replies comment))
                       (sql-null)
                       (comment-id (car (comment-replies comment))))))
+    ;; An upsert, so that re-saving a comment keeps its author_id.
     (sqlite3:execute (*db*) "
-      INSERT OR REPLACE INTO comments
+      INSERT INTO comments
       (id, issue_id, parent_id, author, timestamp, body, attachments)
-      VALUES (?, ?, ?, ?, ?, ?, ?)"
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        issue_id = excluded.issue_id, parent_id = excluded.parent_id,
+        author = excluded.author, timestamp = excluded.timestamp,
+        body = excluded.body, attachments = excluded.attachments"
       id issue-id parent-id author timestamp body attachments)
 
     ;; Save replies recursively -- replies belong to the same issue.

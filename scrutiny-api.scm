@@ -99,6 +99,20 @@
          api:download-attachment
          api:delete-attachment
 
+         ;; Notification API
+         notification->alist
+         api:notifications
+         api:unread-count
+         api:mark-notification-read
+         api:mark-all-read
+         api:watch-issue
+         api:unwatch-issue
+         api:issue-watchers
+         api:watch-project
+         api:unwatch-project
+         api:feed-token
+         api:regenerate-feed-token
+
          ;; Dispatch
          api-dispatch
          )
@@ -123,7 +137,8 @@
         project-management
         label-management
         issue-relations
-        advanced-search)
+        advanced-search
+        notifications)
 
 
 ;;; ============================================================
@@ -252,6 +267,58 @@
 
 
 ;;; ============================================================
+;;; Event helpers
+;;; ============================================================
+
+;; The user name for a user id, or #f.
+(define (username-of uid)
+  (let ((usr (and uid (current-auth-provider) (get-user uid))))
+    (and usr (user-username usr))))
+
+(define (notification->alist n)
+  (let ((ev (notification-event n)))
+    `((id . ,(notification-id n))
+      (type . ,(event-type->string (event-kind ev)))
+      (issue-id . ,(event-issue-id ev))
+      (issue-title . ,(event-issue-title ev))
+      (project-id . ,(event-project-id ev))
+      (summary . ,(event-summary ev))
+      (actor . ,(username-of (event-actor-id ev)))
+      (created-at . ,(notification-created-at n))
+      (read . ,(and (notification-read-at n) #t)))))
+
+;; text cut to at most n characters, on one line.
+(define (one-line text n)
+  (let ((flat (string-translate (or text "") "\r\n\t" "   ")))
+    (if (> (string-length flat) n)
+        (string-append (substring flat 0 (- n 3)) "...")
+        flat)))
+
+(define (field-text v)
+  (cond ((not v) "")
+        ((string? v) v)
+        (else (->string v))))
+
+;; The fields that differ between two field alists, as a list of
+;; ((field . name) (old . text) (new . text)).
+(define (field-changes old new)
+  (filter-map (lambda (key)
+                (let ((before (field-text (alist-ref key old)))
+                      (after (field-text (alist-ref key new))))
+                  (and (not (string=? before after))
+                       `((field . ,(symbol->string key)) (old . ,before) (new . ,after)))))
+              (delete-duplicates (append (map car old) (map car new)))))
+
+(define (changes-summary changes)
+  (string-intersperse
+   (map (lambda (c)
+          (string-append (alist-ref 'field c) ": " (one-line (alist-ref 'old c) 40)
+                         " -> " (one-line (alist-ref 'new c) 40)))
+        changes)
+   "; "))
+
+
+;;; ============================================================
 ;;; Issue API
 ;;; ============================================================
 
@@ -271,30 +338,38 @@
 
 (define (api:create-issue token fields-alist)
   (with-api-error-handling
-   (require-session token "create_issue")
-   (let* ((id (generate-id))
+   (let* ((usr (require-session token "create_issue"))
+          (id (generate-id))
           (ts (current-seconds))
           (issue (make-issue id ts fields-alist '())))
      (save-issue issue)
+     (set-issue-creator! id (user-id usr))
+     (auto-watch-issue! id (user-id usr) "creator")
+     (record-event! (issue-created) id (user-id usr)
+                    (string-append "Issue created by " (user-username usr)))
      `(issue ,(issue->alist issue)))))
 
 (define (api:update-issue token id fields-alist)
   (with-api-error-handling
-   (require-session token "update_issue")
-   (let ((issue (get-issue id)))
+   (let ((usr (require-session token "update_issue"))
+         (issue (get-issue id)))
      (unless issue
        (error "issue-not-found"))
      (let ((updated (make-issue id
                                 (issue-timestamp issue)
                                 fields-alist
-                                (issue-comments issue))))
+                                (issue-comments issue)))
+           (changes (field-changes (issue-fields issue) fields-alist)))
        (save-issue updated)
+       (unless (null? changes)
+         (record-event! (issue-updated) id (user-id usr) (changes-summary changes)
+                        data: `((changes . ,changes))))
        `(issue ,(issue->alist updated))))))
 
 (define (api:comment-issue token id author body)
   (with-api-error-handling
-   (require-session token "comment_issue")
-   (let ((issue (get-issue id)))
+   (let ((usr (require-session token "comment_issue"))
+         (issue (get-issue id)))
      (unless issue
        (error "issue-not-found"))
      (let* ((cid (generate-id))
@@ -306,14 +381,21 @@
                                  (issue-fields issue)
                                  updated-comments)))
        (save-issue updated)
+       (set-comment-author-id! cid (user-id usr))
+       (auto-watch-issue! id (user-id usr) "commenter")
+       (record-event! (issue-commented) id (user-id usr)
+                      (string-append "Comment by " (user-username usr) ": " (one-line body 80))
+                      data: `((comment-id . ,cid)))
        `(ok ,cid)))))
 
 (define (api:delete-issue token id)
   (with-api-error-handling
-   (require-session token "delete_issue")
-   (let ((issue (get-issue id)))
+   (let ((usr (require-session token "delete_issue"))
+         (issue (get-issue id)))
      (unless issue
        (error "issue-not-found"))
+     (record-event! (issue-deleted) id (user-id usr)
+                    (string-append "Issue deleted by " (user-username usr)))
      (delete-issue id)
      '(ok "deleted"))))
 
@@ -538,14 +620,17 @@
 
 (define (api:assign-issue-to-project token issue-id project-id)
   (with-api-error-handling
-   (require-session token "update_issue")
-   (let ((issue (get-issue issue-id))
+   (let ((usr (require-session token "update_issue"))
+         (issue (get-issue issue-id))
          (proj (get-project project-id)))
      (unless issue
        (error "issue-not-found"))
      (unless proj
        (error "project-not-found"))
      (assign-issue-to-project issue-id project-id)
+     (record-event! (issue-added-to-project) issue-id (user-id usr)
+                    (string-append "Added to project " (project-name proj))
+                    project-id: project-id)
      `(ok ,(string-append issue-id " -> " (project-name proj))))))
 
 (define (api:unassign-issue-from-project token issue-id project-id)
@@ -726,6 +811,12 @@
   (let* ((usr (require-session token "comment_issue"))
          (att (make (user-id usr))))
     (save-attachment att)
+    (auto-watch-issue! (attachment-issue-id att) (user-id usr) "uploader")
+    (record-event! (attachment-added) (attachment-issue-id att) (user-id usr)
+                   (string-append "File attached by " (user-username usr) ": "
+                                  (attachment-filename att)
+                                  " (" (format-file-size (attachment-size att)) ")")
+                   data: `((attachment-id . ,(attachment-id att))))
     `(attachment ,(attachment->alist att))))
 
 ;; Attach a file sent as base64 data to an issue, or to one of its
@@ -820,6 +911,89 @@
 
 
 ;;; ============================================================
+;;; Notification API
+;;; ============================================================
+
+;; The caller's notifications, newest first.
+(define (api:notifications token #!key (unread-only #f) (limit #f))
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     `(notifications ,(map notification->alist
+                           (user-notifications (user-id usr)
+                                               unread-only: unread-only limit: limit))))))
+
+(define (api:unread-count token)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     `(count ,(unread-count (user-id usr))))))
+
+(define (api:mark-notification-read token notification-id)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     (if (mark-notification-read! (user-id usr) notification-id)
+         '(ok "read")
+         '(error "notification-not-found")))))
+
+(define (api:mark-all-read token)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     `(ok ,(number->string (mark-all-read! (user-id usr)))))))
+
+(define (require-issue id)
+  (unless (get-issue id)
+    (error "issue-not-found")))
+
+(define (api:watch-issue token issue-id)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     (require-issue issue-id)
+     (watch-issue! issue-id (user-id usr))
+     '(ok "watching"))))
+
+(define (api:unwatch-issue token issue-id)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     (require-issue issue-id)
+     (unwatch-issue! issue-id (user-id usr))
+     '(ok "not-watching"))))
+
+;; The user names of an issue's watchers.
+(define (api:issue-watchers token issue-id)
+  (with-api-error-handling
+   (require-session token "view_issue")
+   (require-issue issue-id)
+   `(watchers ,(filter-map username-of (issue-watchers issue-id)))))
+
+(define (api:watch-project token project-id)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     (unless (get-project project-id)
+       (error "project-not-found"))
+     (watch-project! project-id (user-id usr))
+     '(ok "watching"))))
+
+(define (api:unwatch-project token project-id)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     (unless (get-project project-id)
+       (error "project-not-found"))
+     (unwatch-project! project-id (user-id usr))
+     '(ok "not-watching"))))
+
+;; The caller's secret token for Atom feed URLs.
+(define (api:feed-token token)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     `(feed-token ,(feed-token (user-id usr))))))
+
+;; Replace the caller's feed token; feed URLs with the old one stop working.
+(define (api:regenerate-feed-token token)
+  (with-api-error-handling
+   (let ((usr (require-session token "view_issue")))
+     `(feed-token ,(regenerate-feed-token! (user-id usr))))))
+
+
+;;; ============================================================
 ;;; Dispatch
 ;;; ============================================================
 
@@ -893,6 +1067,17 @@
            ;; Attachments
            ((attach-file)             (apply api:attach-file args))
            ((upload-attachment)        (apply api:upload-attachment args))
+           ((notifications)            (apply api:notifications args))
+           ((unread-count)             (apply api:unread-count args))
+           ((mark-notification-read)   (apply api:mark-notification-read args))
+           ((mark-all-read)            (apply api:mark-all-read args))
+           ((watch-issue)              (apply api:watch-issue args))
+           ((unwatch-issue)            (apply api:unwatch-issue args))
+           ((issue-watchers)           (apply api:issue-watchers args))
+           ((watch-project)            (apply api:watch-project args))
+           ((unwatch-project)          (apply api:unwatch-project args))
+           ((feed-token)               (apply api:feed-token args))
+           ((regenerate-feed-token)    (apply api:regenerate-feed-token args))
            ((issue-attachments)        (apply api:issue-attachments args))
            ((attachment-info)          (apply api:attachment-info args))
            ((attachment-content)       (apply api:attachment-content args))

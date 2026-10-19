@@ -24,6 +24,7 @@
         base64
         scrutiny-lib
         scrutiny-api
+        notifications
         scrutiny-web
         auth-interface
         local-auth-provider
@@ -397,6 +398,67 @@
   ;; which would make a bare substring check pass unconditionally.
   (test-assert "assigned admin role now appears for the plain user"
     (substring-index "<li>admin</li>" (result-body get-r))))
+
+;; 10. Notifications, watching and feeds: the plain user comments on the
+;; admin's issue, and the admin is notified
+(let* ((admin-token (alist-ref 'id (cadr (api:login admin-username admin-password 60))))
+       (issue-r (let* ((csrf (csrf-for "/issues/new" admin-cookie))
+                       (body (form-urlencode-pairs
+                              `(("title" . "Notify Admin Issue") ("status" . "Open")
+                                ("priority" . "Medium") ("description" . "")
+                                ("csrf_token" . ,csrf)))))
+                  (do-request "POST" "/issues" body admin-cookie)))
+       (iid (path-last-segment (result-location issue-r)))
+       (view-path (string-append "/issues/" iid)))
+  (mark-all-read! (user-id (get-user admin-username)))
+  (let ((csrf (csrf-for view-path plain-cookie)))
+    (post-multipart (string-append view-path "/comments")
+                    `(("csrf_token" . ,csrf) ("body" . "a note for the admin"))
+                    '()
+                    plain-cookie))
+
+  (test-assert "the nav bar shows the unread count"
+    (substring-index "Notifications (1)" (result-body (do-request "GET" "/issues" #f admin-cookie))))
+  (let ((page (result-body (do-request "GET" "/notifications" #f admin-cookie))))
+    (test-assert "the notifications page lists the comment"
+      (substring-index "a note for the admin" page))
+    (test-assert "and links to the issue" (substring-index view-path page))
+    (test-assert "and shows the feed address" (substring-index "/notifications.atom" page)))
+
+  (let* ((nid (alist-ref 'id (car (cadr (api:notifications admin-token)))))
+         (csrf (csrf-for "/notifications" admin-cookie))
+         (r (do-request "POST" (string-append "/notifications/" nid "/read")
+                        (form-urlencode-pairs `(("csrf_token" . ,csrf))) admin-cookie)))
+    (test "marking read redirects to the list" 302 (result-status r))
+    (test-assert "and clears the count"
+      (substring-index "Notifications (0)"
+                       (result-body (do-request "GET" "/issues" #f admin-cookie)))))
+
+  (test-assert "the commenter sees an Unwatch button"
+    (substring-index "value=\"Unwatch\"" (result-body (do-request "GET" view-path #f plain-cookie))))
+  (let* ((csrf (csrf-for view-path plain-cookie))
+         (r (do-request "POST" (string-append view-path "/unwatch")
+                        (form-urlencode-pairs `(("csrf_token" . ,csrf))) plain-cookie)))
+    (test "unwatching redirects to the issue" 302 (result-status r))
+    (test-assert "and the button becomes Watch"
+      (substring-index "value=\"Watch\"" (result-body (do-request "GET" view-path #f plain-cookie)))))
+
+  (let* ((token (cadr (api:feed-token admin-token)))
+         (feed (do-request "GET" (string-append "/feeds/" token "/notifications.atom") #f #f))
+         (issue-feed (do-request "GET" (string-append "/feeds/" token "/issues/" iid ".atom") #f #f)))
+    (test "the notifications feed needs no login" 200 (result-status feed))
+    (test-assert "it is served as Atom"
+      (substring-index "application/atom+xml" (or (result-header feed "Content-Type") "")))
+    (test-assert "it holds the comment"
+      (substring-index "a note for the admin" (result-body feed)))
+    (test "the issue feed" 200 (result-status issue-feed))
+    (test-assert "holds the issue's events"
+      (substring-index "<entry>" (result-body issue-feed)))
+    (test "an unknown token is not found" 404
+          (result-status (do-request "GET" "/feeds/not-a-token/notifications.atom" #f #f)))
+    (test "an unknown issue is not found" 404
+          (result-status (do-request "GET" (string-append "/feeds/" token "/issues/nope.atom")
+                                     #f #f)))))
 
 ;; 10. Logout invalidates the bridge
 (let* ((logout-csrf (csrf-for "/issues" admin-cookie))

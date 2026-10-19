@@ -52,7 +52,8 @@
         label-management
         issue-relations
         advanced-search
-        multipart-form)
+        multipart-form
+        notifications)
 
 
 ;;; ============================================================
@@ -112,6 +113,33 @@
 (define (attachment-delete-matcher path)
   (match (path-segments path)
     (("attachments" id "delete") (list id))
+    (_ #f)))
+
+(define (issue-watch-matcher path)
+  (match (path-segments path)
+    (("issues" id "watch") (list id))
+    (_ #f)))
+
+(define (issue-unwatch-matcher path)
+  (match (path-segments path)
+    (("issues" id "unwatch") (list id))
+    (_ #f)))
+
+(define (notification-read-matcher path)
+  (match (path-segments path)
+    (("notifications" id "read") (list id))
+    (_ #f)))
+
+(define (notifications-feed-matcher path)
+  (match (path-segments path)
+    (("feeds" token "notifications.atom") (list token))
+    (_ #f)))
+
+(define (issue-feed-matcher path)
+  (match (path-segments path)
+    (("feeds" token "issues" file)
+     (and (string-suffix? ".atom" file)
+          (list token (substring file 0 (- (string-length file) 5)))))
     (_ #f)))
 
 (define (admin-user-roles-matcher path)
@@ -212,10 +240,18 @@
   `(input (@ (type "hidden") (name "csrf_token")
              (value ,(or ($session 'csrf-token) "")))))
 
+;; The number of unread notifications of the logged-in user, or 0.
+(define (unread-notifications)
+  (let* ((token ($session 'token))
+         (result (and token (api:unread-count token))))
+    (if (and (pair? result) (eq? (car result) 'count)) (cadr result) 0)))
+
 (define (nav-bar)
   `(div (@ (class "nav"))
         (a (@ (href "/issues")) "Issues") " "
         (a (@ (href "/issues/new")) "New Issue") " "
+        (a (@ (href "/notifications"))
+           ,(string-append "Notifications (" (number->string (unread-notifications)) ")")) " "
         (a (@ (href "/admin/users")) "Admin") " "
         (a (@ (href "/admin/roles")) "Roles") " "
         (form (@ (action "/logout") (method "post") (style "display:inline"))
@@ -318,7 +354,17 @@
               " "
               (input (@ (type "submit") (value "Attach file"))))))
 
-(define (render-issue-detail token isu labels id #!optional (atts '()))
+(define (render-watching id watchers)
+  (let ((me ($session 'username)))
+    `(p "Watching: " ,(if (null? watchers) "nobody" (string-intersperse watchers ", ")) " "
+        (form (@ (action ,(string-append "/issues/" id
+                                         (if (member me watchers) "/unwatch" "/watch")))
+                 (method "post") (style "display:inline"))
+              ,(csrf-field)
+              (input (@ (type "submit")
+                        (value ,(if (member me watchers) "Unwatch" "Watch"))))))))
+
+(define (render-issue-detail token isu labels id #!optional (atts '()) (watchers '()))
   (let* ((fields (alist-ref 'fields isu))
          (title (field-value fields 'title ""))
          (status (field-value fields 'status ""))
@@ -339,6 +385,7 @@
                   (style "display:inline"))
                ,(csrf-field)
                (input (@ (type "submit") (value "Delete")))))
+      ,(render-watching id watchers)
       ,(render-attachments id atts)
       (h2 "Comments")
       ,@(map (lambda (c) (render-comment token c)) comments)
@@ -500,8 +547,11 @@
              (dispatch-api-result
               (api:issue-attachments token id)
               (lambda (atts-result)
-                (render-issue-detail token (cadr issue-result) (cadr labels-result) id
-                                     (cadr atts-result)))))))))))
+                (dispatch-api-result
+                 (api:issue-watchers token id)
+                 (lambda (watchers-result)
+                   (render-issue-detail token (cadr issue-result) (cadr labels-result) id
+                                        (cadr atts-result) (cadr watchers-result)))))))))))))
   use-session: #t
   method: '(GET))
 
@@ -638,6 +688,168 @@
 ;;; Admin pages
 ;;; ============================================================
 
+;;; ============================================================
+;;; Watching and notifications
+;;; ============================================================
+
+(define-page issue-watch-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result (api:watch-issue token id)
+                            (lambda (r) (redirect-to (string-append "/issues/" id)))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page issue-unwatch-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result (api:unwatch-issue token id)
+                            (lambda (r) (redirect-to (string-append "/issues/" id)))))))
+  use-session: #t
+  method: '(POST))
+
+;; Where the web interface is served, for links in feeds: the base-url
+;; given to start-web-server, or else the scheme-less host of the request.
+(define *web-base-url* #f)
+
+(define (base-url)
+  (or *web-base-url*
+      (let ((host (header-value 'host (request-headers (current-request)))))
+        (if (pair? host)
+            (string-append "http://" (car host)
+                           (if (cdr host) (string-append ":" (number->string (cdr host))) ""))
+            "http://localhost"))))
+
+(define (render-notification n)
+  `(tr (td ,(if (alist-ref 'read n) "" "*"))
+       (td (a (@ (href ,(string-append "/issues/" (alist-ref 'issue-id n))))
+              ,(alist-ref 'issue-title n)))
+       (td ,(alist-ref 'summary n))
+       (td ,(or (alist-ref 'actor n) ""))
+       (td ,(seconds->string (alist-ref 'created-at n) "%Y-%m-%d %H:%M"))
+       (td ,(if (alist-ref 'read n)
+                ""
+                `(form (@ (action ,(string-append "/notifications/" (alist-ref 'id n) "/read"))
+                          (method "post") (style "display:inline"))
+                       ,(csrf-field)
+                       (input (@ (type "submit") (value "Mark read"))))))))
+
+(define (render-notifications-page ns feed-token)
+  (let ((feed-base (string-append (base-url) "/feeds/" feed-token)))
+    `(div
+      ,(nav-bar)
+      (h1 "Notifications")
+      ,(if (null? ns)
+           '(p "No notifications.")
+           `(div
+             (form (@ (action "/notifications/read-all") (method "post"))
+                   ,(csrf-field)
+                   (input (@ (type "submit") (value "Mark all read"))))
+             (table (@ (border "1"))
+                    (tr (th "") (th "Issue") (th "Change") (th "By") (th "When") (th ""))
+                    ,@(map render-notification ns))))
+      (h2 "Feeds")
+      (p "These Atom feed addresses contain a secret token: anyone who has one can read "
+         "the feed.  Make a new token to stop the old addresses working.")
+      (ul (li "Your notifications: "
+              (a (@ (href ,(string-append feed-base "/notifications.atom"))
+                    (type "application/atom+xml"))
+                 ,(string-append feed-base "/notifications.atom")))
+          (li "One issue: " ,(string-append feed-base "/issues/<issue-id>.atom")))
+      (form (@ (action "/notifications/feed-token") (method "post"))
+            ,(csrf-field)
+            (input (@ (type "submit") (value "Make a new feed token")))))))
+
+(define-page "/notifications"
+  (lambda ()
+    (require-web-session
+     (lambda (token)
+       (dispatch-api-result
+        (api:notifications token limit: 200)
+        (lambda (ns)
+          (dispatch-api-result
+           (api:feed-token token)
+           (lambda (ft) (render-notifications-page (cadr ns) (cadr ft)))))))))
+  use-session: #t
+  method: '(GET))
+
+(define-page notification-read-matcher
+  (lambda (id)
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result (api:mark-notification-read token id)
+                            (lambda (r) (redirect-to "/notifications"))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page "/notifications/read-all"
+  (lambda ()
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result (api:mark-all-read token)
+                            (lambda (r) (redirect-to "/notifications"))))))
+  use-session: #t
+  method: '(POST))
+
+(define-page "/notifications/feed-token"
+  (lambda ()
+    (require-web-session-post
+     (lambda (token)
+       (dispatch-api-result (api:regenerate-feed-token token)
+                            (lambda (r) (redirect-to "/notifications"))))))
+  use-session: #t
+  method: '(POST))
+
+;; Atom feeds.  A feed reader cannot log in, so the token in the URL
+;; stands for the user; an unknown token, or an issue the user may not
+;; see, is answered with 404 Not Found.
+
+(define (atom-response xml)
+  (awful-response-headers '((content-type "application/atom+xml; charset=utf-8")))
+  `(literal ,xml))
+
+(define (not-found-response)
+  (current-response (update-response (current-response) status: 'not-found))
+  "Not found")
+
+(define (user-name-of uid)
+  (let ((usr (and uid (get-user uid))))
+    (and usr (user-username usr))))
+
+(define-page notifications-feed-matcher
+  (lambda (token)
+    (let ((uid (feed-token-user token)))
+      (if (not uid)
+          (not-found-response)
+          (atom-response
+           (notifications->atom (user-notifications uid limit: 100)
+                                (base-url)
+                                (string-append (base-url) "/feeds/" token "/notifications.atom")
+                                actor-name: user-name-of)))))
+  no-template: #t
+  no-session: #t
+  method: '(GET))
+
+(define-page issue-feed-matcher
+  (lambda (token issue-id)
+    (let* ((uid (feed-token-user token))
+           (usr (and uid (get-user uid)))
+           (isu (get-issue issue-id)))
+      (if (not (and usr isu (check-permission usr "view_issue")))
+          (not-found-response)
+          (atom-response
+           (events->atom (issue-events issue-id limit: 100) issue-id (base-url)
+                         (string-append (base-url) "/feeds/" token "/issues/" issue-id ".atom")
+                         title: (string-append "Scrutiny: "
+                                               (or (alist-ref 'title (issue-fields isu)) issue-id))
+                         actor-name: user-name-of)))))
+  no-template: #t
+  no-session: #t
+  method: '(GET))
+
+
 (define-page "/admin/users"
   (lambda ()
     (require-web-session
@@ -727,10 +939,15 @@
   (let ((session-provider (create-db-session-provider (get-db))))
     (set-session-provider! session-provider)))
 
-(define (start-web-server #!key (port (web-server-port)) (debug (web-server-debug)))
+;; base-url is the address the server is reached at, such as
+;; "https://tracker.example.org", used for links in Atom feeds; by default
+;; it is taken from each request's Host header.
+(define (start-web-server #!key (port (web-server-port)) (debug (web-server-debug))
+                          (base-url #f))
   "Start the Scrutiny web UI server on the specified port."
   (web-server-port port)
   (web-server-debug debug)
+  (set! *web-base-url* base-url)
 
   (ensure-db)
   (init-auth)

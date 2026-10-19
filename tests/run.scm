@@ -32,6 +32,9 @@
         issue-relations
         advanced-search
         multipart-form
+        notifications
+        yasos
+        (chicken irregex)
         auth-interface
         local-auth-provider
         session-interface
@@ -1018,6 +1021,159 @@
 (test-end "multipart-form")
 
 ;;; --------------------------------------------------------------------------
+;;; Notifications
+;;; --------------------------------------------------------------------------
+
+(test-begin "notifications")
+
+(define (new-titled-issue title)
+  (let ((iid (generate-id)))
+    (save-issue (make-issue iid (current-seconds) `((title . ,title)) '()))
+    iid))
+
+(define (notified-summaries user)
+  (map (lambda (n) (event-summary (notification-event n))) (user-notifications user)))
+
+(define (count-occurrences needle haystack)
+  (let loop ((start 0) (n 0))
+    (let ((i (substring-index needle haystack start)))
+      (if i (loop (+ i 1) (+ n 1)) n))))
+
+(test-group "recipients"
+  (let ((iid (new-titled-issue "Notify me"))
+        (a (generate-id)) (b (generate-id)) (c (generate-id)))
+    (auto-watch-issue! iid a "creator")
+    (auto-watch-issue! iid b "commenter")
+    (record-event! (issue-commented) iid b "b commented")
+    (test "a watcher is notified" '("b commented") (notified-summaries a))
+    (test "the actor is not" '() (notified-summaries b))
+    (test "a non-watcher is not" '() (notified-summaries c))
+    (unwatch-issue! iid a)
+    (auto-watch-issue! iid a "commenter")
+    (record-event! (issue-updated) iid b "b changed it")
+    (test "an unwatch survives a later automatic watch" '("b commented") (notified-summaries a))
+    (test "watching-issue? after unwatch" #f (watching-issue? iid a))
+    (watch-issue! iid a)
+    (record-event! (attachment-added) iid c "c attached a file")
+    (test "an explicit watch undoes the unwatch" '("c attached a file" "b commented")
+          (notified-summaries a))
+    (test "the watchers are listed" (list a b) (issue-watchers iid))))
+
+(test-group "project watchers"
+  (let ((iid (new-titled-issue "In a project"))
+        (pid (generate-id)) (w (generate-id)) (actor (generate-id)))
+    (watch-project! pid w)
+    (test "project watchers are listed" (list w) (project-watchers pid))
+    (record-event! (issue-added-to-project) iid actor "added to project" project-id: pid)
+    (test "a project watcher hears of an issue added to the project" '("added to project")
+          (notified-summaries w))
+    (sqlite3:execute (get-db) "INSERT INTO project_issues VALUES (?, ?, 0)" pid iid)
+    (record-event! (issue-created) iid actor "created")
+    (test "and of an issue created in it" '("created" "added to project")
+          (notified-summaries w))
+    (record-event! (issue-commented) iid actor "a comment")
+    (test "but not of other changes, unless watching the issue" 2
+          (length (notified-summaries w)))
+    (unwatch-project! pid w)
+    (test "unwatching the project" '() (project-watchers pid))))
+
+(test-group "reading"
+  (let ((iid (new-titled-issue "Read me")) (u (generate-id)) (other (generate-id)))
+    (auto-watch-issue! iid u "creator")
+    (record-event! (issue-commented) iid other "first"
+                   data: '((changes . (((field . "status") (old . "Open") (new . "Done"))))))
+    (record-event! (issue-commented) iid other "second")
+    (let* ((ns (user-notifications u))
+           (first-n (cadr ns)))
+      (test "two unread" 2 (unread-count u))
+      (test "newest first" '("second" "first") (notified-summaries u))
+      (test "events keep their data"
+            '((changes . (((field . "status") (old . "Open") (new . "Done")))))
+            (event-data (notification-event first-n)))
+      (test "events keep the issue title" "Read me" (event-issue-title (notification-event first-n)))
+      (test "event types round-trip" "issue-commented"
+            (event-type->string (event-kind (notification-event first-n))))
+      (test "another user cannot mark it read" #f
+            (mark-notification-read! other (notification-id first-n)))
+      (test "its owner can" #t (mark-notification-read! u (notification-id first-n)))
+      (test "one unread left" 1 (unread-count u))
+      (test "unread-only lists it" '("second")
+            (map (lambda (n) (event-summary (notification-event n)))
+                 (user-notifications u unread-only: #t)))
+      (test "limit" 1 (length (user-notifications u limit: 1)))
+      (test "mark-all-read! reports how many it marked" 1 (mark-all-read! u))
+      (test "none unread" 0 (unread-count u)))
+    (test "the issue's events, newest first" '("second" "first")
+          (map event-summary (issue-events iid)))
+    (delete-issue iid)
+    (test "notifications survive the issue's deletion" 2 (length (user-notifications u)))
+    (test "and so do its events" 2 (length (issue-events iid)))
+    (test "its watchers are removed" '() (issue-watchers iid))))
+
+(test-group "feed tokens"
+  (let* ((u1 (generate-id)) (u2 (generate-id))
+         (t1 (feed-token u1)) (t2 (feed-token u2)))
+    (test "a token is 32 hex digits" 32 (string-length t1))
+    (test-assert "users get different tokens" (not (string=? t1 t2)))
+    (test "a token is stable" t1 (feed-token u1))
+    (test "a token names its user" u1 (feed-token-user t1))
+    (let ((t3 (regenerate-feed-token! u1)))
+      (test-assert "regenerating changes it" (not (string=? t1 t3)))
+      (test "the old token no longer works" #f (feed-token-user t1))
+      (test "the new one does" u1 (feed-token-user t3)))
+    (test "an unknown token names nobody" #f (feed-token-user "nope"))))
+
+(test-group "atom feeds"
+  (let ((iid (new-titled-issue "Feeds & <things>")) (u (generate-id)) (actor (generate-id)))
+    (auto-watch-issue! iid u "creator")
+    (record-event! (issue-commented) iid actor "commented")
+    (record-event! (issue-updated) iid actor "status: Open -> Done")
+    (let ((feed (notifications->atom (user-notifications u) "http://t.example" "http://t.example/feed"
+                                     actor-name: (lambda (id) (and (equal? id actor) "bob")))))
+      (test-assert "is an Atom feed"
+        (substring-index "<feed xmlns=\"http://www.w3.org/2005/Atom\">" feed))
+      (test "has one entry per notification" 2 (count-occurrences "<entry>" feed))
+      (test-assert "titles are escaped"
+        (substring-index "Feeds &amp; &lt;things&gt;: commented" feed))
+      (test-assert "entries link to the issue page"
+        (substring-index (string-append "href=\"http://t.example/issues/" iid "\"") feed))
+      (test-assert "entries name the actor" (substring-index "<name>bob</name>" feed))
+      (test-assert "times are RFC 3339 in UTC"
+        (irregex-search "<updated>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z</updated>"
+                        feed))
+      (test-assert "the feed links to itself" (substring-index "href=\"http://t.example/feed\"" feed)))
+    (let ((feed (events->atom (issue-events iid) iid "http://t.example" "http://t.example/f")))
+      (test "an issue feed has one entry per event" 2 (count-occurrences "<entry>" feed))
+      (test-assert "an unknown actor is shown as Scrutiny"
+        (substring-index "<name>Scrutiny</name>" feed)))))
+
+(test-group "channels"
+  (let* ((received '())
+         (ch (object ((channel? self) #t)
+                     ((channel-name self) "test")
+                     ((channel-deliver! self n) (set! received (cons n received)))))
+         (broken (object ((channel? self) #t)
+                         ((channel-name self) "broken")
+                         ((channel-deliver! self n) (error "unreachable"))))
+         (iid (new-titled-issue "Channels"))
+         (u1 (generate-id)) (u2 (generate-id)))
+    (auto-watch-issue! iid u1 "creator")
+    (auto-watch-issue! iid u2 "commenter")
+    (register-notification-channel! broken)
+    (register-notification-channel! ch)
+    (record-event! (issue-commented) iid #f "to the channel")
+    (test "a channel gets each new notification" 2 (length received))
+    (test "a failing channel does not stop the others or the event" 1
+          (length (issue-events iid)))
+    (unregister-notification-channel! ch)
+    (unregister-notification-channel! broken)
+    (test "unregistered channels are gone" '() (notification-channels))
+    (test "registering a non-channel is refused" 'error
+          (condition-case (register-notification-channel! 42) (e () 'error)))))
+
+(test-end "notifications")
+
+;;; --------------------------------------------------------------------------
 ;;; API layer tests
 ;;; --------------------------------------------------------------------------
 
@@ -1185,6 +1341,86 @@
           (api:upload-attachment owner "no-such-issue" "a" #f (base64-encode "x")))
     (test "listing an unknown issue is refused" '(error "issue-not-found")
           (api:issue-attachments owner "no-such-issue"))))
+
+;; -- Notification API ----------------------------------------------------------
+
+(test-group "notification API"
+  (let* ((owner (api-token "notif-owner"))
+         (other (api-token "notif-other"))
+         (admin (begin (api-token "notif-admin")
+                       (assign-role-to-user (user-id (get-user "notif-admin")) "admin")
+                       (alist-ref 'id (cadr (api:login "notif-admin" "pass123" 3600)))))
+         (summaries (lambda (token)
+                      (map (lambda (n) (alist-ref 'summary n))
+                           (cadr (api:notifications token)))))
+         (iid (alist-ref 'id (cadr (api:create-issue owner '((title . "Watched") (status . "Open")))))))
+    (test "creating an issue makes its creator a watcher" '("notif-owner")
+          (cadr (api:issue-watchers owner iid)))
+    (test "the creator is recorded" (user-id (get-user "notif-owner")) (issue-creator iid))
+    (test "creating it notifies nobody" '() (summaries owner))
+
+    (api:comment-issue other iid "someone" "Line one\nline two")
+    (let ((n (car (cadr (api:notifications owner)))))
+      (test "a comment notifies the creator" "issue-commented" (alist-ref 'type n))
+      (test "the summary names the commenter and quotes the comment on one line"
+            "Comment by notif-other: Line one line two" (alist-ref 'summary n))
+      (test "the actor is named" "notif-other" (alist-ref 'actor n))
+      (test "the issue title is included" "Watched" (alist-ref 'issue-title n))
+      (test "it is unread" #f (alist-ref 'read n)))
+    (test "the commenter now watches the issue" '("notif-owner" "notif-other")
+          (cadr (api:issue-watchers owner iid)))
+    (test "the comment's author id is recorded" (user-id (get-user "notif-other"))
+          (comment-author-id (alist-ref 'id (car (alist-ref 'comments (cadr (api:get-issue owner iid)))))))
+    (test "the commenter is not notified of their own comment" '() (summaries other))
+
+    (api:update-issue owner iid '((title . "Watched") (status . "Done")))
+    (test "an update notifies the other watchers, listing the changed fields"
+          "status: Open -> Done" (car (summaries other)))
+    (api:update-issue owner iid '((title . "Watched") (status . "Done")))
+    (test "an update that changes nothing notifies nobody" 1 (length (summaries other)))
+
+    (api:upload-attachment other iid "log.txt" #f (base64-encode "hello"))
+    (test "an attachment notifies the watchers" "File attached by notif-other: log.txt (5 B)"
+          (car (summaries owner)))
+
+    (test "unread count" '(count 2) (api:unread-count owner))
+    (let ((nid (alist-ref 'id (car (cadr (api:notifications owner))))))
+      (test "another user cannot mark it read" '(error "notification-not-found")
+            (api:mark-notification-read other nid))
+      (test "its owner can" '(ok "read") (api:mark-notification-read owner nid))
+      (test "unread-only leaves it out" 1
+            (length (cadr (api:notifications owner unread-only: #t)))))
+    (test "mark all read" '(ok "1") (api:mark-all-read owner))
+    (test "nothing unread" '(count 0) (api:unread-count owner))
+
+    (test "unwatching" '(ok "not-watching") (api:unwatch-issue owner iid))
+    (api:comment-issue other iid "someone" "after unwatch")
+    (test "an unwatched issue sends nothing" '(count 0) (api:unread-count owner))
+    (test "watching again" '(ok "watching") (api:watch-issue owner iid))
+    (test "watching an unknown issue is refused" '(error "issue-not-found")
+          (api:watch-issue owner "no-such-issue"))
+
+    (let ((pid (alist-ref 'id (cadr (api:create-project admin "Notif project" "")))))
+      (test "watching a project" '(ok "watching") (api:watch-project other pid))
+      (api:assign-issue-to-project owner iid pid)
+      (test "a project watcher hears of an issue added to the project"
+            "Added to project Notif project" (car (summaries other)))
+      (test "unwatching a project" '(ok "not-watching") (api:unwatch-project other pid))
+      (test "watching an unknown project is refused" '(error "project-not-found")
+            (api:watch-project other "no-such-project")))
+
+    (api:delete-issue admin iid)
+    (test "deleting an issue notifies its watchers" "Issue deleted by notif-admin"
+          (car (summaries owner)))
+    (test "with the issue's title" "Watched"
+          (alist-ref 'issue-title (car (cadr (api:notifications owner)))))
+
+    (let ((t1 (cadr (api:feed-token owner))))
+      (test "the feed token is stable" t1 (cadr (api:feed-token owner)))
+      (test-assert "regenerating it changes it"
+        (not (string=? t1 (cadr (api:regenerate-feed-token owner))))))
+    (test "notifications need a session" '(error "invalid-session")
+          (api:notifications "bad-token"))))
 
 ;; -- Dispatch ----------------------------------------------------------------
 

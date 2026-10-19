@@ -73,6 +73,14 @@ differences from version 1.
 project repository columns and rebuilds `attachments` with its current
 constraints, so a database from just before versioning matches version 2.
 
+Later migrations, each described in the comment at the top of its file:
+
+| Migration | Change |
+|---|---|
+| `0003_reset_attempts` | The table behind the password-reset rate limit. |
+| `0004_attachment_storage` | Attachments belong to an issue, optionally through a comment, and are stored as bytes with size, SHA-256 and uploader. |
+| `0005_notifications` | Issue creators and comment authors as user ids; issue and project watchers; events; notifications; feed tokens. |
+
 ## SQL functions available to migrations
 
 SQLite has no base64 or SHA-256 functions, so the migration runner defines

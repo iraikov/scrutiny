@@ -59,14 +59,14 @@
 ;; Run one CLI command with the given lines fed to its stdin (in
 ;; order, one per prompt), inside the scratch dir/home, and return its
 ;; full stdout+stderr as a string.
-(define (run-cli command input-lines)
+(define (run-cli command input-lines #!optional (home scratch-home))
   (set! call-counter (+ call-counter 1))
   (let ((input-file (format "~A/in-~A.txt" scratch-dir call-counter))
         (output-file (format "~A/out-~A.txt" scratch-dir call-counter)))
     (call-with-output-file input-file
       (lambda (p) (for-each (lambda (line) (display line p) (newline p)) input-lines)))
     (system (format "cd ~A && env HOME=~A ~A ~A < ~A > ~A 2>&1"
-                     scratch-dir scratch-home cli-binary command input-file output-file))
+                     scratch-dir home cli-binary command input-file output-file))
     (call-with-input-file output-file (lambda (p) (read-string #f p)))))
 
 (test-begin "scrutiny-cli fixes")
@@ -146,6 +146,47 @@
     (test-assert "delete-attachment survives end of input"
       (substring-index "cancelled" (run-cli (format "delete-attachment ~A" att-id) '())))))
 
+;; Notifications: a second user, with its own HOME and so its own
+;; session, comments on the admin's issue.
+(define second-home (make-pathname scratch-dir "home2"))
+(create-directory second-home #t)
+(define (run-cli-2 command input-lines) (run-cli command input-lines second-home))
+
+(run-cli "mark-all-read" '())
+(run-cli-2 "register" (list "cliuser" "cliuser@example.com" "cliuserpass123"))
+(run-cli-2 "login" (list "cliuser" "cliuserpass123"))
+(run-cli-2 (format "comment ~A \"ping from cliuser\"" cli-issue-id) (list "cliuser"))
+
+(let ((out (run-cli "notifications" '())))
+  (test-assert "notifications lists the other user's comment"
+    (substring-index "Comment by cliuser: ping from cliuser" out))
+  (let ((nid (value-after "[" out)))
+    (test-assert "mark-read marks it"
+      (substring-index "Marked read" (run-cli (format "mark-read ~A" (string-trim-right nid #\])) '())))))
+(test-assert "no unread notifications after"
+  (substring-index "No unread notifications" (run-cli "notifications" '())))
+(test-assert "all lists it still"
+  (substring-index "ping from cliuser" (run-cli "notifications all" '())))
+
+(run-cli-2 (format "comment ~A \"second ping\"" cli-issue-id) (list "cliuser"))
+(test-assert "list ends with the unread count"
+  (substring-index "1 unread notification" (run-cli "list" '())))
+(test-assert "mark-all-read"
+  (substring-index "Marked 1 notification(s) read" (run-cli "mark-all-read" '())))
+
+(test-assert "watchers lists the creator and the commenter"
+  (substring-index "cliadmin, cliuser" (run-cli (format "watchers ~A" cli-issue-id) '())))
+(test-assert "unwatch"
+  (substring-index "No longer watching" (run-cli (format "unwatch ~A" cli-issue-id) '())))
+(run-cli-2 (format "comment ~A \"unheard\"" cli-issue-id) (list "cliuser"))
+(test-assert "an unwatched issue sends nothing"
+  (substring-index "No unread notifications" (run-cli "notifications" '())))
+(test-assert "watch"
+  (substring-index "Watching issue" (run-cli (format "watch ~A" cli-issue-id) '())))
+(test-assert "feed-url prints the feed addresses"
+  (substring-index "/notifications.atom" (run-cli "feed-url" '())))
+
+(run-cli-2 "logout" '())
 (run-cli "logout" '())
 
 (test-end "scrutiny-cli fixes")

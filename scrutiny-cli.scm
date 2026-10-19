@@ -290,7 +290,8 @@
            ((null? (api-data result))
             (printf "No issues found.\n"))
            (else
-            (format-issue-table (api-data result)))))
+            (format-issue-table (api-data result))))
+          (print-unread-count token))
         (printf "Not logged in. Please login first with 'login' command.\n"))))
 
 
@@ -1334,6 +1335,88 @@
                    (printf "Deletion cancelled.\n")))))))))
 
 
+;;; Notification commands
+
+(define (print-unread-count token)
+  (let ((result (api:unread-count token)))
+    (when (and (not (api-error? result)) (> (cadr result) 0))
+      (printf "\n~A unread notification~A (see 'notifications')\n"
+              (cadr result) (if (= (cadr result) 1) "" "s")))))
+
+;; One notification: unread marker, time and issue title, then the
+;; change and the notification's id.
+(define (format-notification n)
+  (printf "~A ~A  ~A\n    ~A\n    [~A]\n"
+          (if (alist-ref 'read n) " " "*")
+          (format-timestamp (alist-get 'created-at n))
+          (alist-get 'issue-title n)
+          (alist-get 'summary n)
+          (alist-get 'id n)))
+
+;; notifications [all]: unread notifications, or all with "all".
+(define (cmd-notifications args)
+  (with-token
+   (lambda (token)
+     (let* ((all (and (pair? args) (string=? (car args) "all")))
+            (result (api:notifications token unread-only: (not all) limit: 100)))
+       (cond ((api-error? result) (print-api-error result))
+             ((null? (api-data result))
+              (printf (if all "No notifications.\n" "No unread notifications.\n")))
+             (else (for-each format-notification (api-data result))))))))
+
+(define (cmd-mark-read args)
+  (with-token
+   (lambda (token)
+     (let ((result (api:mark-notification-read token (arg-or-prompt args 0 "Notification ID"))))
+       (if (api-error? result)
+           (print-api-error result)
+           (printf "Marked read.\n"))))))
+
+(define (cmd-mark-all-read)
+  (with-token
+   (lambda (token)
+     (let ((result (api:mark-all-read token)))
+       (if (api-error? result)
+           (print-api-error result)
+           (printf "Marked ~A notification(s) read.\n" (cadr result)))))))
+
+;; Run the API call (proc token id) on the first argument and print message.
+(define (watch-command args label proc message)
+  (with-token
+   (lambda (token)
+     (let* ((id (arg-or-prompt args 0 label))
+            (result (proc token id)))
+       (if (api-error? result)
+           (print-api-error result)
+           (printf message id))))))
+
+(define (cmd-watchers args)
+  (with-token
+   (lambda (token)
+     (let* ((id (arg-or-prompt args 0 "Issue ID"))
+            (result (api:issue-watchers token id)))
+       (cond ((api-error? result) (print-api-error result))
+             ((null? (api-data result)) (printf "Nobody watches issue ~A.\n" id))
+             (else (printf "Watching issue ~A: ~A\n" id
+                           (string-intersperse (api-data result) ", "))))))))
+
+;; feed-url [regenerate]: the Atom feed addresses of the logged-in user.
+;; They are relative to the web server unless SCRUTINY_WEB_URL names it.
+(define (cmd-feed-url args)
+  (with-token
+   (lambda (token)
+     (let ((result (if (and (pair? args) (string=? (car args) "regenerate"))
+                       (api:regenerate-feed-token token)
+                       (api:feed-token token)))
+           (base (or (get-environment-variable "SCRUTINY_WEB_URL") "")))
+       (if (api-error? result)
+           (print-api-error result)
+           (let ((prefix (string-append base "/feeds/" (cadr result))))
+             (printf "Notifications: ~A/notifications.atom\n" prefix)
+             (printf "One issue:     ~A/issues/<issue-id>.atom\n" prefix)
+             (printf "Anyone with these addresses can read the feeds; 'feed-url regenerate' replaces them.\n")))))))
+
+
 ;;; Help
 
 (define (show-help)
@@ -1404,6 +1487,16 @@
   (printf "  db-migrate [file]     Back up if needed, apply pending migrations, exit\n")
   (printf "  db-backup [file]      Write a backup copy of the database\n")
   (printf "  db-verify [file]      Compare the schema with its recorded version\n")
+  (printf "\nNotification commands:\n")
+  (printf "  notifications [all]   List unread (or all) notifications\n")
+  (printf "  mark-read <id>        Mark a notification read\n")
+  (printf "  mark-all-read         Mark every notification read\n")
+  (printf "  watch <issue-id>      Be notified of changes to an issue\n")
+  (printf "  unwatch <issue-id>    Stop being notified of an issue\n")
+  (printf "  watchers <issue-id>   List who watches an issue\n")
+  (printf "  watch-project <id>    Be notified of issues created in or added to a project\n")
+  (printf "  unwatch-project <id>  Stop watching a project\n")
+  (printf "  feed-url [regenerate] Show (or replace) your Atom feed addresses\n")
   (printf "\nGeneral commands:\n")
   (printf "  help                  Show this help message\n"))
 
@@ -1575,6 +1668,19 @@
            ;; attachment management
            ((attach-file)      (cmd-attach-file args))
            ((issue-attachments) (cmd-issue-attachments args))
+           ((notifications)    (cmd-notifications args))
+           ((mark-read)        (cmd-mark-read args))
+           ((mark-all-read)    (cmd-mark-all-read))
+           ((watch)            (watch-command args "Issue ID" api:watch-issue
+                                              "Watching issue ~A.\n"))
+           ((unwatch)          (watch-command args "Issue ID" api:unwatch-issue
+                                              "No longer watching issue ~A.\n"))
+           ((watchers)         (cmd-watchers args))
+           ((watch-project)    (watch-command args "Project ID" api:watch-project
+                                              "Watching project ~A.\n"))
+           ((unwatch-project)  (watch-command args "Project ID" api:unwatch-project
+                                              "No longer watching project ~A.\n"))
+           ((feed-url)         (cmd-feed-url args))
            ((view-attachment)  (if (null? args)
                                    (printf "Error: view-attachment requires an attachment ID\n")
                                    (cmd-view-attachment (car args))))

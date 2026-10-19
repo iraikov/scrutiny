@@ -92,7 +92,7 @@
 ;; changes existing rows, add an upgrade fixture and a test for it below,
 ;; then raise the number.
 (test-assert "latest migration has been checked for an upgrade fixture"
-             (= latest-version 4))
+             (= latest-version 5))
 
 (test-end "migrations are append-only")
 
@@ -201,6 +201,21 @@
   (test "and roll back, keeping the attachment as it was" "empty.txt"
         (attachment-column db "a2" "filename"))
   (test "at version 3" 3 (applied-version db)))
+
+(let-values (((db file) (database-at 4 "at_0004.sql")))
+  (test "a database at 0004 migrates to the latest version" latest-version
+        (migrate-db! db db-file: file))
+  (test "its schema has the shape of its version" '() (verify-schema db))
+  (test "a comment by a user gets that user's id" "u1"
+        (scalar db "SELECT author_id FROM comments WHERE id = 'c1'"))
+  (test "a comment by an unknown name gets none" #t
+        (sql-null? (scalar db "SELECT author_id FROM comments WHERE id = 'c3'")))
+  (test "a commenter watches the issue once, however many comments"
+        '(("i1" "u1" 1 "commenter" 1700000001))
+        (sqlite3:map-row list db "SELECT issue_id, user_id, watching, reason, created_at
+                                  FROM issue_watchers"))
+  (test "older issues have no creator" #t
+        (sql-null? (scalar db "SELECT created_by FROM issues WHERE id = 'i1'"))))
 
 (test-end "upgrades")
 

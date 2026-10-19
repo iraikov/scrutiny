@@ -17,6 +17,7 @@ all three built on top of the same core library and s-expression API layer.
 - Full-text and field-based advanced search
 - Role-based access control (RBAC): users, roles, and permissions
 - Token-based sessions with password reset support
+- Notifications when watched issues change, in the CLI, the web UI, the REST API and Atom feeds
 - A REST API and a cookie-authenticated web UI, both routed through the same `scrutiny-api` layer.
 
 ## Requirements
@@ -90,6 +91,19 @@ scrutiny delete-attachment <attachment-id>
 
 Attachments are limited to 10 MB each. Only the person who added a file, or a user with the `delete_issue` permission (an admin), can delete it. Deleting an issue deletes its comments and attachments too.
 
+### Notifications
+
+You watch an issue when you create it, comment on it or attach a file to it, and you can watch or unwatch any issue yourself. Watching a project tells you about issues created in it or added to it. When someone else changes a watched issue, you get a notification. You are never notified of your own changes.
+
+```bash
+scrutiny notifications            # unread notifications; "notifications all" for all
+scrutiny mark-read <id>           # or: scrutiny mark-all-read
+scrutiny watch <issue-id>         # unwatch, watchers, watch-project, unwatch-project
+scrutiny feed-url                 # your Atom feed addresses; "feed-url regenerate" replaces them
+```
+
+`list` ends with the number of unread notifications. Feed addresses contain a secret token, since a feed reader cannot log in; set `SCRUTINY_WEB_URL` (for example `https://tracker.example.org`) to have `feed-url` print full addresses. The web server takes a `base-url:` argument for the links inside feeds; otherwise it uses each request's Host header.
+
 ## Getting started: the web interface
 
 The web UI (`scrutiny-web.scm`) is a library extension, not a standalone program, so it needs to be started it from a short Scheme script. Create a file, e.g. `start-web.scm`:
@@ -120,6 +134,7 @@ Visit `http://localhost:8080/login`, log in with a user you registered via the C
 
 - list, view, create, edit, delete, and comment on issues at `/issues`
 - attach files to an issue or with a comment, download them, and delete them
+- watch or unwatch an issue, and read your notifications at `/notifications`, which also shows your Atom feed addresses
 - manage users and roles at `/admin/users` and `/admin/roles` (admin only)
 
 Log out from the nav bar, or `Ctrl-C` the process to stop the server.
@@ -166,6 +181,23 @@ All need an `Authorization: Bearer <token>` header. File data is sent and return
 
 An upload over the size limit gets `413`. `start-rest-server` takes `max-attachment-size:` (in bytes) to change the limit.
 
+## REST notification endpoints
+
+All need an `Authorization: Bearer <token>` header.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/notifications?unread=1&limit=N` | The caller's notifications, newest first; both parameters are optional. |
+| `GET /api/v1/notifications/count` | The number of unread notifications. |
+| `POST /api/v1/notifications/:id/read` | Mark one read. |
+| `POST /api/v1/notifications/read-all` | Mark all read. |
+| `PUT` / `DELETE /api/v1/issues/:id/watch` | Watch or unwatch an issue. |
+| `GET /api/v1/issues/:id/watchers` | The user names watching an issue. |
+| `PUT` / `DELETE /api/v1/projects/:id/watch` | Watch or unwatch a project. |
+| `GET` / `POST /api/v1/me/feed-token` | The caller's feed token; `POST` makes a new one. |
+
+The Atom feeds are served by the web server, without a login: `/feeds/<token>/notifications.atom` and `/feeds/<token>/issues/<issue-id>.atom`.
+
 ## Running the tests
 
 ```bash
@@ -184,6 +216,7 @@ This runs the full suite, including live-server groups for both the REST API and
 | Auth | `auth-interface.scm`, `local-auth-provider.scm` | Provider-based authentication, password hashing, RBAC |
 | Sessions | `session-interface.scm`, `db-session-provider.scm` | Token-based session storage |
 | Extensions | `project-management.scm`, `label-management.scm`, `issue-relations.scm`, `advanced-search.scm` | Projects, labels, relations, search |
+| Notifications | `notifications.scm` | Events, watchers, notifications, feed tokens, Atom feeds, delivery channels |
 | API layer | `scrutiny-api.scm` | The single s-expression interface every front end is built on |
 | Front ends | `scrutiny-cli.scm`, `scrutiny-rest.scm`, `scrutiny-web.scm` | CLI, JSON REST API, and browser UI |
 

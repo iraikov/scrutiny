@@ -804,6 +804,53 @@
         (car (http-request-auth 'GET (api (format "attachments/~A/content" att-id))
                                 rest-test-token))))
 
+;; -- Notification Tests -----------------------------------------------------
+
+(api:register "rest-watcher" "rest-watcher@example.com" "pass123")
+(define n-other-token
+  (alist-ref 'id (cadr (api:login "rest-watcher" "pass123" 3600))))
+(define (n-get path token) (http-request-auth 'GET (api path) token))
+(define n-issue-id
+  (json-get-nested (parse-json (cdr (post-json "issues" rest-test-token
+                                               '((fields . ((title . "REST watched")))))))
+                   '(issue id)))
+
+(test-group "notification endpoints"
+  (test "notifications need a token" 401 (car (http-request 'GET (api "notifications"))))
+  (test "watch an issue" 200
+        (car (http-request-auth 'PUT (api (format "issues/~A/watch" n-issue-id)) n-other-token)))
+  (test "watchers lists creator and watcher" 2
+        (length (json-get (parse-json (cdr (n-get (format "issues/~A/watchers" n-issue-id)
+                                                  n-other-token)))
+                          'watchers)))
+  (post-json (format "issues/~A/comments" n-issue-id) rest-test-token
+             '((author . "tester") (body . "for the watcher")))
+  (test "the count shows one unread" 1
+        (json-get (parse-json (cdr (n-get "notifications/count" n-other-token))) 'count))
+  (let* ((body (parse-json (cdr (n-get "notifications?unread=1" n-other-token))))
+         (n (car (json-get body 'notifications))))
+    (test "the notification is listed" "issue-commented" (json-get n 'type))
+    (test "with the issue title" "REST watched" (json-get n 'issue-title))
+    (test "another user's notification is a 404" 404
+          (car (post-json (format "notifications/~A/read" (json-get n 'id)) rest-test-token '())))
+    (test "marking it read" 200
+          (car (post-json (format "notifications/~A/read" (json-get n 'id)) n-other-token '()))))
+  (test "nothing unread after" 0
+        (json-get (parse-json (cdr (n-get "notifications/count" n-other-token))) 'count))
+  (test "limit" 1
+        (length (json-get (parse-json (cdr (n-get "notifications?limit=1" n-other-token)))
+                          'notifications)))
+  (test "read-all" 200 (car (post-json "notifications/read-all" n-other-token '())))
+  (test "unwatch an issue" 200
+        (car (http-request-auth 'DELETE (api (format "issues/~A/watch" n-issue-id)) n-other-token)))
+  (test "watching an unknown project is a 404" 404
+        (car (http-request-auth 'PUT (api "projects/no-such-project/watch") n-other-token)))
+  (let ((t1 (json-get (parse-json (cdr (n-get "me/feed-token" n-other-token))) 'feed_token)))
+    (test "the feed token is 32 hex digits" 32 (string-length t1))
+    (test-assert "POST makes a new one"
+      (not (equal? t1 (json-get (parse-json (cdr (post-json "me/feed-token" n-other-token '())))
+                                'feed_token))))))
+
 (test-group "POST /auth/reset-request rate limit"
   (define (reset-request)
     (car (http-request 'POST
