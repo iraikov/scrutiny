@@ -3,16 +3,16 @@
 ;; Versioned, forward-only schema migrations for the Scrutiny SQLite
 ;; database.
 ;;
-;; The migrations are the files migrations/NNNN_name.sql.  They are read
-;; when this module is compiled and carried inside it, so an installed
-;; Scrutiny always knows exactly which schema versions it understands.
-;; A migration is never edited once committed; a change to the schema is
-;; always a new file with the next number.
+;; The migrations are the files migrations/NNNN_name.sql.  They are
+;; read when this module is compiled and integrated inside it, so an
+;; installed Scrutiny always knows exactly which schema versions it
+;; understands.  A change to the schema is always a new migrations
+;; file with the next number.
 ;;
 ;; Each database records the migrations applied to it in the table
-;; _scrutiny_migrations, one row per version with the SHA-384 checksum of
-;; the file that was run.  migrate-db! compares that record with the
-;; embedded migrations and then:
+;; _scrutiny_migrations, one row per version with the SHA-384 checksum
+;; of the file that was run.  migrate-db! compares that record with
+;; the embedded migrations and then:
 ;;
 ;;   * applies the missing ones in ascending order, each inside its own
 ;;     BEGIN IMMEDIATE transaction together with its bookkeeping row, after
@@ -527,16 +527,31 @@
 (define (all-but-first n lst)
   (if (> (length lst) n) (drop lst n) '()))
 
-;; Bring db up to the latest embedded migration.  db-file names the
-;; database file, for backups; when backup is true and there is something
-;; to apply to a database that already holds data, a backup is taken
-;; first.  target, when given, stops after that version instead of the
-;; latest, as upgrade tests need.  report, when given, is called with a one-line message for each
-;; adoption, backup and migration applied to such a database; creating a
-;; new database is silent.  Returns the version the database is at
-;; afterwards.  Signals a schema-migration condition when the database is
-;; newer, edited, dirty, of an unknown unversioned shape, or when a
-;; migration fails.
+;; Applies the pending embedded migrations to db, in order of version.
+;;
+;; An empty database gets the bookkeeping table and then every
+;; migration.  An unversioned database is first adopted at the highest
+;; version whose schema it matches.  Each migration runs in its own
+;; transaction, so a failed migration leaves db at the version before it.
+;;
+;; Arguments:
+;;   db       an open sqlite3 database.
+;;   db-file  the file db was opened from, where backups are written;
+;;            #f or an in-memory name means no backup is possible.
+;;   backup   when true, a database that already holds tables is copied
+;;            with backup-db! before anything is changed.
+;;   report   #f, or a procedure called with a one-line message for each
+;;            adoption, backup and applied migration.  Nothing is reported
+;;            while a new, empty database is set up.
+;;   target   the last version to apply; defaults to latest-version.
+;;
+;; Returns the version db is at afterwards.
+;;
+;; Raises a schema-migration condition, without changing db, if db
+;; records a version this build does not know, records a migration whose
+;; checksum differs from the embedded one, records a failed migration, or
+;; is unversioned with a schema that matches no version.  Also raises one
+;; when a migration fails.
 (define (migrate-db! db #!key (db-file #f) (backup #t) (report #f)
                      (target latest-version))
   (sqlite3:set-busy-handler! db (sqlite3:make-busy-timeout 10000))
@@ -558,10 +573,13 @@
         (say "adopted unversioned database at version "
              (number->string (adopt-legacy! db))))
       (else #f))
+    ;; Read the status again: creating the bookkeeping table or adopting
+    ;; an unversioned database changes it.
     (let ((st (database-status db)))
       (cases schema-status st
         (status-up-to-date (v) v)
         (status-behind (v pending)
+          ;; An adopted database was already backed up before adoption.
           (unless (status-legacy? initial) (backup-first!))
           (for-each (lambda (m)
                       (when (<= (migration-version m) target)
