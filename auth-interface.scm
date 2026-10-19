@@ -26,6 +26,7 @@
          hash-password
          verify-password
          generate-reset-token
+         random-hex
          )
         
         (import scheme
@@ -83,10 +84,19 @@
          (computed-hash (blob->string (pbkdf2-hmac-sha256 password salt 10000 37))))
     (equal? stored-hash computed-hash)))
 
-;; Generate a secure reset token
+;; N bytes from the operating system's entropy source, as 2N lowercase
+;; hex digits.  Tokens and identifiers are built from this so that they
+;; cannot be predicted from the time or from another process's output.
+(define (random-hex n)
+  (let ((bytes (blob->string (random-bytes (make-blob n)))))
+    (apply string-append
+           (map (lambda (c)
+                  (let ((h (number->string (char->integer c) 16)))
+                    (if (= (string-length h) 1) (string-append "0" h) h)))
+                (string->list bytes)))))
+
+;; Generate a secure reset token: the time followed by 128 random bits
 (define (generate-reset-token)
-  (let* ((timestamp (number->string (current-seconds)))
-         (random-part (number->string (pseudo-random-integer 1000000000))))
-    (string-append "reset-" timestamp "-" random-part)))
+  (string-append "reset-" (number->string (current-seconds)) "-" (random-hex 16)))
 
 )

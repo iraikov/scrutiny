@@ -1432,6 +1432,71 @@
   (test "dispatch invalid format" 'error
         (car (api-dispatch 'not-a-list))))
 
+;; -- Tokens and identifiers ------------------------------------------------
+;;
+;; Each token or ID is PREFIX-SECONDS-HEX.  Two values made in the same
+;; second must still differ, so the random part has to come from the
+;; operating system's entropy source rather than an unseeded generator.
+
+(define (token-seconds tok)
+  (let ((parts (string-split tok "-")))
+    (list-ref parts (- (length parts) 2))))
+
+(define (token-random-part tok)
+  (last (string-split tok "-")))
+
+(define (hex-string? s)
+  (and (string-every (lambda (c) (memv c (string->list "0123456789abcdef"))) s) #t))
+
+;; Two values from MAKE that carry the same seconds field.
+(define (same-second-pair make)
+  (let loop ()
+    (let* ((a (make)) (b (make)))
+      (if (string=? (token-seconds a) (token-seconds b))
+          (list a b)
+          (loop)))))
+
+(define (check-token-pair label prefix hex-len pair)
+  (let ((a (car pair)) (b (cadr pair)))
+    (test (string-append label " made in the same second differ") #f
+          (string=? a b))
+    (test (string-append label " has prefix " prefix) #t
+          (string-prefix? prefix a))
+    (test (string-append label " random part length") hex-len
+          (string-length (token-random-part a)))
+    (test (string-append label " random part is hex") #t
+          (hex-string? (token-random-part a)))))
+
+(test-group "token-randomness"
+  (test "random-hex length" 32 (string-length (random-hex 16)))
+  (test "random-hex is hex" #t (hex-string? (random-hex 16)))
+
+  (let ((uid (user-id (get-user "testuser"))))
+    (check-token-pair "session token" "session-" 32
+                      (same-second-pair
+                       (lambda () (session-id (create-session uid))))))
+
+  (check-token-pair "reset token" "reset-" 32
+                    (same-second-pair generate-reset-token))
+
+  (let ((n 0))
+    (define (fresh-name base)
+      (set! n (+ n 1))
+      (string-append base "-randomness-" (number->string n)))
+    (check-token-pair "role id" "role-" 12
+                      (same-second-pair
+                       (lambda () (create-role (fresh-name "role") "r"))))
+    (check-token-pair "permission id" "perm-" 12
+                      (same-second-pair
+                       (lambda () (create-permission (fresh-name "perm") "p"))))
+    (check-token-pair "user id" "user-" 12
+                      (same-second-pair
+                       (lambda ()
+                         (let ((name (fresh-name "user")))
+                           (register-user name (string-append name "@example.com")
+                                          "pass123")
+                           (user-id (get-user name))))))))
+
 (test-end "scrutiny-api")
 
 ;;; --------------------------------------------------------------------------

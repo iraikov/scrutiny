@@ -39,7 +39,8 @@
                          "auth-interface"))
              (extension db-session-provider (csc-options "-O3" "-d1")
                         (component-dependencies
-                         "session-interface"))
+                         "session-interface"
+                         "auth-interface"))
              (extension credentials (csc-options "-O3" "-d1")
                         (component-dependencies
                          "scrutiny-lib"))

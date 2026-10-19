@@ -8,14 +8,14 @@
                 (chicken base)
                 (chicken condition)
                 (chicken string)
-                (chicken random)
                 (chicken time)
                 (chicken format)
                 (chicken port)
                 srfi-69
                 (prefix sqlite3 sqlite3:)
                 json
-                session-interface)
+                session-interface
+                (only auth-interface random-hex))
 
 ;; Safe version of sqlite3:first-row that returns #f on exception
 (define-syntax sqlite3:safe-first-row
@@ -25,11 +25,9 @@
       (sqlite3:first-row db query arg ...)
       [(exn sqlite3) #f])]))
 
-;; Generate a cryptographically secure session token
+;; Generate a session token: the time followed by 128 random bits
 (define (generate-token)
-  (let* ((timestamp (number->string (current-seconds)))
-         (random-part (number->string (pseudo-random-integer 1000000000))))
-    (string-append "session-" timestamp "-" random-part)))
+  (string-append "session-" (number->string (current-seconds)) "-" (random-hex 16)))
 
 ;; Create a database-backed session provider
 (define (create-db-session-provider db #!key (default-ttl (* 60 60 24)))

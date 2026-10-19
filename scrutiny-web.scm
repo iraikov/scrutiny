@@ -29,7 +29,6 @@
         (chicken time)
         (chicken format)
         (chicken string)
-        (chicken random)
         srfi-1
         srfi-13
         srfi-18
@@ -164,8 +163,7 @@
         (thunk token))))
 
 (define (generate-csrf-token)
-  (string-append "csrf-" (number->string (current-seconds)) "-"
-                 (number->string (pseudo-random-integer 1000000000))))
+  (string-append "csrf-" (number->string (current-seconds)) "-" (random-hex 16)))
 
 (define (require-web-session-post thunk)
   (require-web-session

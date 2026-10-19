@@ -20,7 +20,6 @@
                 (chicken blob)
                 (chicken condition)
                 (chicken string)
-                (chicken random)
                 (chicken time)
                 (chicken format)
                 (chicken port)
@@ -42,7 +41,7 @@
 ;; Create a role
 (define (create-role name description)
   (let ((id (string-append "role-" (number->string (current-seconds))
-                           "-" (number->string (pseudo-random-integer 1000000)))))
+                           "-" (random-hex 6))))
     (sqlite3:execute (get-db) "
         INSERT INTO roles (id, name, description)
         VALUES (?, ?, ?)"
@@ -52,7 +51,7 @@
   ;; Create a permission
 (define (create-permission name description)
   (let ((id (string-append "perm-" (number->string (current-seconds))
-                             "-" (number->string (pseudo-random-integer 1000000)))))
+                             "-" (random-hex 6))))
     (sqlite3:execute (get-db) "
         INSERT INTO permissions (id, name, description)
         VALUES (?, ?, ?)"
@@ -250,7 +249,7 @@
         (register
          (lambda (username email password . metadata-args)
            (let* ((id (string-append "user-" (number->string (current-seconds)) 
-                                    "-" (number->string (pseudo-random-integer 1000000))))
+                                    "-" (random-hex 6)))
                   (password-hash (hash-password password))
                   (metadata (if (null? metadata-args) 
                                "{}" 

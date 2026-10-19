@@ -375,6 +375,15 @@
        (r (do-request "POST" "/login" body)))
   (set! plain-cookie (result-cookie r)))
 
+;; Each login gets its own CSRF token, with 128 random bits after the time.
+(let ((admin-csrf (csrf-for "/issues/new" admin-cookie))
+      (plain-csrf (csrf-for "/issues/new" plain-cookie)))
+  (test "two logins get different csrf tokens" #f
+        (string=? admin-csrf plain-csrf))
+  (test "csrf token has prefix csrf-" #t (string-prefix? "csrf-" plain-csrf))
+  (test "csrf token random part is 32 hex digits" 32
+        (string-length (last (string-split plain-csrf "-")))))
+
 (let ((r (do-request "GET" "/admin/users" #f plain-cookie)))
   (test-assert "non-admin sees permission-denied on /admin/users"
     (substring-index "do not have permission" (result-body r)))
