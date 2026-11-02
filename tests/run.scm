@@ -1827,6 +1827,19 @@
 
 
 ;;; --------------------------------------------------------------------------
+;;; CHICKEN 5 data suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-c5-golden.scm checks that values written by the CHICKEN 5
+;; build (password hashes, keys, encrypted credentials, an attachment)
+;; are still read correctly.  It opens its own scratch database.
+(test-begin "CHICKEN 5 data (golden vectors)")
+(test "tests/test-c5-golden.scm passes" 0
+      (run-suite "tests/test-c5-golden.scm"))
+(test-end "CHICKEN 5 data (golden vectors)")
+
+
+;;; --------------------------------------------------------------------------
 ;;; CLI regression suite (separate process)
 ;;; --------------------------------------------------------------------------
 

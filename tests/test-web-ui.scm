@@ -71,19 +71,24 @@
   (string (string-ref hex-digits (quotient n 16))
           (string-ref hex-digits (remainder n 16))))
 
+;; The UTF-8 encoding of text s, as a raw string (one character per
+;; byte), the form request bodies are built in.
+(define (utf8-raw s) (latin1->string (string->utf8 s)))
+
 (define (form-urlencode-pairs pairs)
-  ;; Minimal application/x-www-form-urlencoded encoder -- good enough
-  ;; for the plain ASCII test fixture values used below.
+  ;; Minimal application/x-www-form-urlencoded encoder: ASCII letters
+  ;; and digits are kept, every other byte of the UTF-8 text is escaped.
   (define (enc s)
     (with-output-to-string
       (lambda ()
         (string-for-each
          (lambda (c)
-           (cond ((or (char-alphabetic? c) (char-numeric? c))
-                  (write-char c))
-                 ((char=? c #\space) (write-char #\+))
-                 (else (display "%") (display (byte->hex (char->integer c))))))
-         s))))
+           (let ((n (char->integer c)))
+             (cond ((or (<= 48 n 57) (<= 65 n 90) (<= 97 n 122))
+                    (write-char c))
+                   ((char=? c #\space) (write-char #\+))
+                   (else (display "%") (display (byte->hex n))))))
+         (utf8-raw s)))))
   (string-intersperse
    (map (lambda (p) (string-append (enc (car p)) "=" (enc (cdr p)))) pairs)
    "&"))
@@ -158,8 +163,10 @@
   (last (string-split path "/")))
 
 ;; A multipart/form-data body with the given ordinary fields, (name .
-;; value), and files, (name filename content-type data).  Returns the
-;; body and its Content-Type header value.
+;; value), and files, (name filename content-type data).  Names, values
+;; and file names are text, sent as UTF-8; data is a raw string, sent as
+;; the bytes it stands for.  Returns the body (a raw string) and its
+;; Content-Type header value.
 (define multipart-boundary "scrutiny-test-boundary-7MA4YWxkTrZu0gW")
 
 (define (multipart-encode fields files)
@@ -168,14 +175,14 @@
     (apply string-append
            (map (lambda (f)
                   (string-append "--" multipart-boundary "\r\n"
-                                 "Content-Disposition: form-data; name=\"" (car f) "\"\r\n\r\n"
-                                 (cdr f) "\r\n"))
+                                 "Content-Disposition: form-data; name=\"" (utf8-raw (car f)) "\"\r\n\r\n"
+                                 (utf8-raw (cdr f)) "\r\n"))
                 fields))
     (apply string-append
            (map (lambda (f)
                   (string-append "--" multipart-boundary "\r\n"
-                                 "Content-Disposition: form-data; name=\"" (car f)
-                                 "\"; filename=\"" (cadr f) "\"\r\n"
+                                 "Content-Disposition: form-data; name=\"" (utf8-raw (car f))
+                                 "\"; filename=\"" (utf8-raw (cadr f)) "\"\r\n"
                                  "Content-Type: " (caddr f) "\r\n\r\n"
                                  (cadddr f) "\r\n"))
                 files))
@@ -274,6 +281,33 @@
        (get-r (do-request "GET" path #f admin-cookie)))
   (test-assert "comment persists across a fresh GET"
     (substring-index "A distinctive comment body" (result-body get-r))))
+
+;; 5a. Non-ASCII text through an urlencoded form and a multipart form.
+;; Pages are read as raw strings, so text is looked for as its UTF-8
+;; bytes.
+(test-group "non-ASCII text"
+ (let* ((title "Gr\xfc;\xdf;e aus \x65e5;\x672c; -- caf\xe9;")
+       (comment "\x8a55;\x8ad6; -- r\xe9;sum\xe9; na\xef;ve")
+       (filename "voil\xe0; \x6587;\x66f8;.txt")
+       (csrf (csrf-for "/issues/new" admin-cookie))
+       (r (do-request "POST" "/issues"
+                      (form-urlencode-pairs
+                       `(("title" . ,title) ("status" . "Open") ("priority" . "Low")
+                         ("description" . "") ("csrf_token" . ,csrf)))
+                      admin-cookie))
+       (iid (path-last-segment (result-location r)))
+       (path (string-append "/issues/" iid)))
+  (test-assert "a non-ASCII title from a form is shown unchanged"
+    (substring-index (utf8-raw title) (result-body (do-request "GET" path #f admin-cookie))))
+  (post-multipart (string-append path "/comments")
+                  `(("csrf_token" . ,(csrf-for path admin-cookie)) ("body" . ,comment))
+                  `(("file" ,filename "text/plain" "x"))
+                  admin-cookie)
+  (let ((page (result-body (do-request "GET" path #f admin-cookie))))
+    (test-assert "a non-ASCII comment from a multipart form is shown unchanged"
+      (substring-index (utf8-raw comment) page))
+    (test-assert "the non-ASCII file name is shown unchanged"
+      (substring-index (utf8-raw filename) page)))))
 
 ;; 5b. CSRF negative test: missing token is rejected, and the state is unchanged
 (let* ((path (string-append "/issues/" created-issue-id))

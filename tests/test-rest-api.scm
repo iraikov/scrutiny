@@ -870,6 +870,39 @@
     (test "the sixth within the hour is refused with 429" 429
           (list-ref statuses 5))))
 
+;; Non-ASCII text in request and response bodies.  A request body's
+;; Content-Length counts bytes, which differ from characters here; the
+;; response is read as a raw string and decoded.
+(test-group "non-ASCII text"
+  (define (response-json result)
+    (parse-json (utf8->string (string->latin1 (cdr result)))))
+  (define username "gr\xfc;n-\x65e5;\x672c;")
+  (define password "p\xe4;ssw\xf6;rd-\x79d8;\x5bc6;")
+  (define title "Gr\xfc;\xdf;e aus \x65e5;\x672c; -- caf\xe9;")
+  (let ((result (http-request 'POST (api "auth/register")
+                              (json-write->string `((username . ,username)
+                                                    (email . "gruen@example.com")
+                                                    (password . ,password))))))
+    (test "registering a non-ASCII user returns 200" 200 (car result))
+    (test "the username comes back unchanged" username
+          (json-get-nested (response-json result) '(user username))))
+  (let ((login (lambda (pw)
+                 (http-request 'POST (api "auth/login")
+                               (json-write->string `((username . ,username)
+                                                     (password . ,pw)))))))
+    (let ((token (json-get-nested (response-json (login password)) '(session id))))
+      (test-assert "the non-ASCII password logs in" (string? token))
+      (test "a password differing in one character does not" #f
+            (json-get-nested (response-json (login "p\xe4;ssw\xf6;rd-\x79d8;"))
+                             '(session id)))
+      (let* ((created (post-json "issues" token `((fields . ((title . ,title))))))
+             (id (json-get-nested (response-json created) '(issue id))))
+        (test "an issue with a non-ASCII title is created" 200 (car created))
+        (test "its title reads back unchanged" title
+              (json-get-nested (response-json
+                                (http-request-auth 'GET (api (format "issues/~A" id)) token))
+                               '(issue fields title)))))))
+
 (test-end "scrutiny-rest")
 
 ;; Cleanup
