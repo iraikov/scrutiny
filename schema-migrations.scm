@@ -416,15 +416,20 @@
              (if end (loop (string-trim (substring s (+ end 2)))) "")))
           (else s))))
 
-;; Run every statement in sql, one at a time.
+;; Run every statement in sql, one at a time.  Each statement is
+;; finalized after it runs.  When a statement fails, finalizing it
+;; signals the same failure again; that second signal is ignored, and the
+;; original error is re-signalled after the statement is finalized, so
+;; that callers see exactly one error.
 (define (execute-script! db sql)
   (let loop ((rest (skip-blanks sql)))
     (unless (string-null? rest)
       (let-values (((stmt tail) (sqlite3:prepare db rest)))
-        (dynamic-wind
-         void
-         (lambda () (sqlite3:execute stmt))
-         (lambda () (sqlite3:finalize! stmt)))
+        (handle-exceptions e
+            (begin (handle-exceptions ignored #f (sqlite3:finalize! stmt))
+                   (abort e))
+          (sqlite3:execute stmt))
+        (sqlite3:finalize! stmt)
         (loop (skip-blanks tail))))))
 
 (define (exn-message e)
