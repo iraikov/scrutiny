@@ -16,9 +16,9 @@
                matchable yasos
                )
 
- ; Components are built with -O1.  In CHICKEN 6.0.0, -O2 and above
- ; enable closure sharing, which can corrupt state in threaded code
- ; (fixed in CHICKEN 6.1.0); the web and REST servers run in threads.
+ ; Components are built with -O1, which keeps closure sharing off: the
+ ; web and REST servers run in threads, and closure sharing in CHICKEN
+ ; 6.0.0 is not safe for threaded code.
 
  (author "Ivan Raikov")
 

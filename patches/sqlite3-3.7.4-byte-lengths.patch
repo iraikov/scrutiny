@@ -1,0 +1,37 @@
+--- a/sqlite3.scm
++++ b/sqlite3.scm
+@@ -105,6 +105,7 @@
+   (chicken fixnum)
+   (chicken blob)
+   (chicken memory)
++  (chicken memory representation)
+   (chicken format)
+   (srfi 1)
+   (srfi 13)
+@@ -454,7 +455,7 @@
+       ((foreign-lambda* void
+           ((sqlite3:context ctx) (c-string v) (int n))
+           "sqlite3_result_text(ctx, v, n, SQLITE_TRANSIENT);")
+-        ctx v (string-length v))]
++        ctx v (number-of-bytes v))]
+     [(sql-null? v)
+       ((foreign-lambda void "sqlite3_result_null" sqlite3:context)
+         ctx)]
+@@ -714,7 +715,7 @@
+             sqlite3:database (const c-string) int
+             (c-pointer sqlite3:statement)
+             (c-pointer (const c-string)))
+-          db (string-append sql) (string-length sql) #$stmt #$tail)
++          db (string-append sql) (number-of-bytes sql) #$stmt #$tail)
+           => (lambda (err)
+               (case err
+                 [(busy)
+@@ -793,7 +794,7 @@
+       (cond [((foreign-lambda* sqlite3:status
+                 ((sqlite3:statement stmt) (int i) (c-string v) (int n))
+                 "return(sqlite3_bind_text(stmt, i, v, n, SQLITE_TRANSIENT));")
+-              stmt (fx+ i 1) v (string-length v))
++              stmt (fx+ i 1) v (number-of-bytes v))
+         => (abort-sqlite3-error 'bind! (statement-database stmt) stmt i v)])]
+     [(sql-null? v)
+       (cond [((foreign-lambda sqlite3:status "sqlite3_bind_null" sqlite3:statement int)

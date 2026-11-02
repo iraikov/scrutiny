@@ -262,8 +262,7 @@
 ;;
 ;; intarweb already parses content-length into a number and
 ;; content-type into a symbol (or #(symbol params) when a charset is
-;; present) -- no utf8->string/string->number conversion is needed
-;; or correct here.
+;; present).
 (define (read-json-body req)
   (condition-case
    (let* ((headers (request-headers req))

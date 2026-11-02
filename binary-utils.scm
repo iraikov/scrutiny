@@ -1,7 +1,7 @@
 ;; binary-utils.scm
 ;;
 ;; Conversions between text, bytes and the "raw strings" that some eggs
-;; still use for binary data.
+;; use for binary data.
 ;;
 ;; Scrutiny handles three kinds of value:
 ;;
@@ -15,9 +15,9 @@
 ;; bytes and raw strings with string->latin1 and latin1->string.
 ;;
 ;; Text must not be handed to those eggs directly: a character above 255
-;; does not fit in a byte.  text->raw first encodes text as UTF-8, which is
-;; also how the CHICKEN 5 build of Scrutiny saw every string, so values
-;; derived from text (password hashes, for one) stay the same.
+;; does not fit in a byte.  text->raw first encodes text as UTF-8, so a
+;; value derived from text, such as a password hash, depends on its
+;; UTF-8 bytes.
 
 (module binary-utils
         (

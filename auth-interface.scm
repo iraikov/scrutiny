@@ -69,9 +69,8 @@
 (define prompt-password
   (foreign-lambda nonnull-c-string "getpass" nonnull-c-string))
 
-;; The PBKDF2 key of password with salt (a raw string), as a raw string.
-;; The password is taken as its UTF-8 bytes, as the CHICKEN 5 build did,
-;; so that stored hashes still verify.
+;; The PBKDF2 key of password (text) with salt (a raw string), as a raw
+;; string.  The key is derived from the UTF-8 bytes of the password.
 (define (password-key password salt)
   (latin1->string (pbkdf2-hmac-sha256 (text->raw password) salt 10000 37)))
 
