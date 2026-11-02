@@ -94,7 +94,7 @@
         message-digest
         sha2
         sql-null
-        (prefix sqlite3 sqlite3:)
+        (prefix locked-sqlite3 sqlite3:)
         (only schema-migrations migrate-db!)
         binary-utils
         auth-interface

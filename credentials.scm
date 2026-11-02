@@ -34,7 +34,7 @@
                 (chicken format)
                 (chicken string)
                 (chicken time)
-                (prefix sqlite3 sqlite3:)
+                (prefix locked-sqlite3 sqlite3:)
                 (openssl random)
                 (openssl digest)
                 (openssl cipher)

@@ -13,7 +13,7 @@
                 (chicken format)
                 (chicken port)
                 srfi-69
-                (prefix sqlite3 sqlite3:)
+                (prefix locked-sqlite3 sqlite3:)
                 json
                 session-interface
                 (only auth-interface random-hex))

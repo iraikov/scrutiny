@@ -27,7 +27,7 @@
                 (chicken format)
                 srfi-1
                 srfi-13
-                (prefix sqlite3 sqlite3:)
+                (prefix locked-sqlite3 sqlite3:)
                 scrutiny-lib
                 label-management
                 project-management

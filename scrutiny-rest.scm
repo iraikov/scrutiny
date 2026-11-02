@@ -55,7 +55,7 @@
         datatype
         matchable
         json
-        (prefix sqlite3 sqlite3:)
+        (prefix locked-sqlite3 sqlite3:)
         spiffy
         intarweb
         uri-common

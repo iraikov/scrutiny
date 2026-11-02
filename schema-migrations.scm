@@ -107,7 +107,7 @@
                 sha2
                 base64
                 sql-null
-                (prefix sqlite3 sqlite3:))
+                (prefix locked-sqlite3 sqlite3:))
 
         (import-for-syntax (chicken file)
                            (chicken io)
@@ -434,15 +434,18 @@
 
 ;; Run thunk inside BEGIN IMMEDIATE ... COMMIT; roll back and re-signal on
 ;; any error.  The IMMEDIATE lock keeps two processes from migrating the
-;; same database at once.
+;; same database at once, and the database lock keeps other threads off
+;; the connection meanwhile.
 (define (with-write-lock db thunk)
-  (sqlite3:execute db "BEGIN IMMEDIATE TRANSACTION;")
-  (handle-exceptions e
-      (begin (sqlite3:execute db "ROLLBACK TRANSACTION;")
-             (abort e))
-    (let ((result (thunk)))
-      (sqlite3:execute db "COMMIT TRANSACTION;")
-      result)))
+  (sqlite3:call-with-db-lock
+   (lambda ()
+     (sqlite3:execute db "BEGIN IMMEDIATE TRANSACTION;")
+     (handle-exceptions e
+         (begin (sqlite3:execute db "ROLLBACK TRANSACTION;")
+                (abort e))
+       (let ((result (thunk)))
+         (sqlite3:execute db "COMMIT TRANSACTION;")
+         result)))))
 
 (define (record-migration! db m elapsed)
   (sqlite3:execute db (string-append "INSERT INTO " bookkeeping-table "

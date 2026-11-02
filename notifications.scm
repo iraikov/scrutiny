@@ -71,7 +71,7 @@
                 sql-null
                 sxml-transforms
                 yasos
-                (prefix sqlite3 sqlite3:)
+                (prefix locked-sqlite3 sqlite3:)
                 binary-utils
                 scrutiny-lib)
 

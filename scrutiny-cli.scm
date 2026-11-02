@@ -32,7 +32,7 @@
         srfi-1
         srfi-13
         json
-        (prefix sqlite3 sqlite3:)
+        (prefix locked-sqlite3 sqlite3:)
          scrutiny-lib
          auth-interface
          local-auth-provider

@@ -24,7 +24,10 @@
 
  (synopsis "Issue tracking system.")
 
- (components (extension schema-migrations (csc-options "-O1" "-d1")
+ (components (extension locked-sqlite3 (csc-options "-O1" "-d1"))
+             (extension schema-migrations (csc-options "-O1" "-d1")
+                        (component-dependencies
+                         "locked-sqlite3")
                         (source-dependencies
                          "migrations/0001_baseline.sql"
                          "migrations/0002_project_repository_and_attachments.sql"
@@ -34,6 +37,7 @@
              (extension binary-utils (csc-options "-O1" "-d1"))
              (extension scrutiny-lib (csc-options "-O1" "-d1")
                         (component-dependencies
+                         "locked-sqlite3"
                          "binary-utils"
                          "schema-migrations"
                          "auth-interface"
@@ -44,9 +48,11 @@
              (extension session-interface (csc-options "-O1" "-d1"))
              (extension local-auth-provider (csc-options "-O1" "-d1")
                         (component-dependencies
+                         "locked-sqlite3"
                          "auth-interface"))
              (extension db-session-provider (csc-options "-O1" "-d1")
                         (component-dependencies
+                         "locked-sqlite3"
                          "session-interface"
                          "auth-interface"))
              (extension credentials (csc-options "-O1" "-d1")

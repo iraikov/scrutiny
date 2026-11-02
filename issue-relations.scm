@@ -40,7 +40,7 @@
                 (chicken time)
                 srfi-1
                 datatype
-                (prefix sqlite3 sqlite3:)
+                (prefix locked-sqlite3 sqlite3:)
                 scrutiny-lib
                 )
 

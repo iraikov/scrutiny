@@ -1827,6 +1827,19 @@
 
 
 ;;; --------------------------------------------------------------------------
+;;; Shared connection suite (separate process)
+;;; --------------------------------------------------------------------------
+
+;; tests/test-shared-db.scm runs many threads' transactions and
+;; statements on one connection at once.  It opens its own scratch
+;; databases, so it runs as a subprocess like the suites above.
+(test-begin "locked-sqlite3 (shared connection)")
+(test "tests/test-shared-db.scm passes" 0
+      (run-suite "tests/test-shared-db.scm"))
+(test-end "locked-sqlite3 (shared connection)")
+
+
+;;; --------------------------------------------------------------------------
 ;;; CHICKEN 5 data suite (separate process)
 ;;; --------------------------------------------------------------------------
 
