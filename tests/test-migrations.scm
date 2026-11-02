@@ -6,8 +6,9 @@
 ;;; dirty and unrecognised databases are refused.
 
 (import scheme
+        (scheme base)
         (chicken base)
-        (chicken blob)
+        (chicken bytevector)
         (chicken condition)
         (chicken file)
         (chicken io)
@@ -131,7 +132,7 @@
         (columns db "projects"))
   (test "project rows are kept" "Alpha" (scalar db "SELECT name FROM projects WHERE id = 'p1'"))
   (test "attachment rows are kept, decoded to bytes" "hello"
-        (blob->string (scalar db "SELECT data FROM attachments WHERE id = 'a1'")))
+        (latin1->string (scalar db "SELECT data FROM attachments WHERE id = 'a1'")))
   (test-assert "attachments get a created_at time"
                (integer? (scalar db "SELECT created_at FROM attachments WHERE id = 'a1'")))
   (test "a backup is taken first" 1 (length (backups-of file)))
@@ -175,7 +176,7 @@
   (test "its schema has the shape of its version" '() (verify-schema db))
   (test "base64 data is decoded to the exact bytes"
         (list->string (map integer->char (iota 256)))
-        (blob->string (attachment-column db "a1" "data")))
+        (latin1->string (attachment-column db "a1" "data")))
   (test "size is the decoded length" 256 (attachment-column db "a1" "size"))
   (test "sha256 is the digest of the bytes"
         "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"

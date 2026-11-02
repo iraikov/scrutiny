@@ -27,8 +27,9 @@
          )
 
         (import scheme
+                (scheme base)
                 (chicken base)
-                (chicken blob)
+                (chicken bytevector)
                 (chicken bitwise)
                 (chicken format)
                 (chicken string)
@@ -39,14 +40,26 @@
                 (openssl cipher)
                 pbkdf2
                 base64
+                binary-utils
                 scrutiny-lib
                 )
 
 
 ;;; Private helpers
 
+;; Keys, salts and digests are raw strings (one character per byte; see
+;; binary-utils.scm), which is what base64-encode and pbkdf2 take.
+
 (define *sha256-digest* (digest-by-name "sha256"))
-(define (sha256-string s) (string-digest *sha256-digest* s))
+
+;; The SHA-256 digest of the raw string s, as a raw string.
+(define (sha256-string s)
+  (latin1->string (bytevector-digest *sha256-digest* (string->latin1 s))))
+
+;; The private key of a user: the PBKDF2 key of password (text) with
+;; salt (a raw string), as a raw string.
+(define (password-private-key password salt)
+  (latin1->string (pbkdf2-hmac-sha256 (text->raw password) salt 10000 32)))
 
 (define *aes-256-gcm* (cipher-by-name "aes-256-gcm"))
 
@@ -75,8 +88,8 @@
 ;; Generate a PBKDF2-derived key pair for a user and persist the salt and
 ;; public key.  Returns the raw private key string.
 (define (generate-user-keys user-id password)
-  (let* ((salt        (blob->string (random-bytes 16)))
-         (private-key (blob->string (pbkdf2-hmac-sha256 password salt 10000 32)))
+  (let* ((salt        (latin1->string (random-bytes 16)))
+         (private-key (password-private-key password salt))
          (public-key  (base64-encode (sha256-string private-key))))
     (ensure-db)
     (sqlite3:execute (get-db) "
@@ -96,7 +109,7 @@
         (error 'get-user-private-key
                (format "No key found for user: ~A" user-id))
         (let* ((salt        (base64-decode (car rows)))
-               (private-key (blob->string (pbkdf2-hmac-sha256 password salt 10000 32))))
+               (private-key (password-private-key password salt)))
           private-key))))
 
 
@@ -104,7 +117,7 @@
 
 ;; Generate a fresh 256-bit symmetric project key encoded as base64.
 (define (generate-project-key)
-  (base64-encode (blob->string (random-bytes 32))))
+  (base64-encode (latin1->string (random-bytes 32))))
 
 ;; Read the plaintext project key stored in the projects table.
 (define (get-project-key project-id)
@@ -121,25 +134,26 @@
 ;;; AES-256-GCM credential encryption
 
 ;; Returns "$"-joined base64(iv)$base64(ciphertext)$base64(tag).
-;; key and iv must be blobs for the openssl cipher API.
+;; The openssl cipher API takes and returns bytevectors; credentials
+;; (text) are encrypted as their UTF-8 bytes.
 (define (encrypt-project-credentials credentials project-key)
-  (let* ((key-blob (string->blob (base64-decode project-key)))
-         (iv-blob  (random-bytes 12)))
-    (let-values (((ct tag) (string-encrypt-and-digest *aes-256-gcm* credentials
-                                                       key-blob iv-blob
-                                                       tag-length: 16)))
-      (string-append (base64-encode (blob->string iv-blob)) "$"
-                     (base64-encode ct) "$"
-                     (base64-encode tag)))))
+  (let* ((key (string->latin1 (base64-decode project-key)))
+         (iv  (random-bytes 12)))
+    (let-values (((ct tag) (bytevector-encrypt-and-digest *aes-256-gcm*
+                                                          (string->utf8 credentials)
+                                                          key iv
+                                                          tag-length: 16)))
+      (string-append (base64-encode (latin1->string iv)) "$"
+                     (base64-encode (latin1->string ct)) "$"
+                     (base64-encode (latin1->string tag))))))
 
 ;; Inverse of `encrypt-project-credentials`.
 (define (decrypt-project-credentials encrypted-data project-key)
-  (let* ((parts    (string-split encrypted-data "$"))
-         (iv-blob  (string->blob (base64-decode (list-ref parts 0))))
-         (ct       (base64-decode (list-ref parts 1)))
-         (tag      (base64-decode (list-ref parts 2)))
-         (key-blob (string->blob (base64-decode project-key))))
-    (string-decrypt-and-verify *aes-256-gcm* ct tag key-blob iv-blob)))
+  (let* ((parts (string-split encrypted-data "$"))
+         (bytes (lambda (i) (string->latin1 (base64-decode (list-ref parts i)))))
+         (key   (string->latin1 (base64-decode project-key))))
+    (utf8->string
+     (bytevector-decrypt-and-verify *aes-256-gcm* (bytes 1) (bytes 2) key (bytes 0)))))
 
 
 ;;; Per-user project-key wrapping (XOR with user's public key material)

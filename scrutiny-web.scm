@@ -24,6 +24,7 @@
          )
 
 (import scheme
+        (scheme base)
         (chicken base)
         (chicken condition)
         (chicken time)
@@ -34,7 +35,7 @@
         srfi-18
         matchable
         base64
-        (chicken blob)
+        (chicken bytevector)
         (chicken time posix)
         intarweb
         spiffy
@@ -603,12 +604,12 @@
    (api:upload-attachment token id
                           (multipart-part-filename file)
                           (multipart-part-content-type file)
-                          (base64-encode (multipart-part-data file))
+                          (base64-encode (latin1->string (multipart-part-data file)))
                           comment-id)
    (lambda (result) (on-success))))
 
 (define (too-large? file)
-  (and file (> (string-length (multipart-part-data file)) (max-attachment-size))))
+  (and file (> (bytevector-length (multipart-part-data file)) (max-attachment-size))))
 
 ;; A comment, optionally with a file.  The form is multipart so that it
 ;; can carry the file; a urlencoded post (no file) is accepted too.
@@ -667,16 +668,24 @@
         (api:attachment-content token id)
         (lambda (result)
           (let* ((meta (cadr result))
-                 (bytes (blob->string (caddr result)))
+                 (bytes (caddr result))
                  (ct (alist-ref 'content-type meta))
                  (filename (safe-attachment-filename (alist-ref 'filename meta))))
-            ;; nosniff keeps a browser from rendering, say, an uploaded
-            ;; HTML file as a page of this site.
-            (awful-response-headers
-             `((content-type ,ct)
-               (content-disposition ,(vector 'attachment (list (cons 'filename filename))))
-               (x-content-type-options "nosniff")))
-            `(literal ,bytes)))))))
+            ;; The file's bytes cannot go through awful's page output,
+            ;; which writes text; a page that returns a procedure sends
+            ;; its own response.  nosniff keeps a browser from rendering,
+            ;; say, an uploaded HTML file as a page of this site.
+            (lambda ()
+              (with-headers
+               `((content-type ,ct)
+                 (content-disposition ,(vector 'attachment (list (cons 'filename filename))))
+                 (x-content-type-options "nosniff")
+                 (content-length ,(bytevector-length bytes)))
+               (lambda ()
+                 (write-logged-response)
+                 (unless (eq? 'HEAD (request-method (current-request)))
+                   (write-bytevector bytes (response-port (current-response))))
+                 (finish-response-body (current-response)))))))))))
   no-template: #t
   use-session: #t
   method: '(GET))

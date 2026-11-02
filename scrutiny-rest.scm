@@ -36,6 +36,7 @@
          )
 
 (import scheme
+        (scheme base)
         (chicken base)
         (chicken condition)
         (chicken time)
@@ -45,13 +46,12 @@
         (chicken pathname)
         (chicken io)
         (chicken port)
-        (chicken blob)
+        (chicken bytevector)
         (only (chicken tcp) tcp-listen tcp-close)
         srfi-1
         srfi-13
         srfi-18
         srfi-69
-        r6rs.bytevectors
         datatype
         matchable
         json
@@ -272,10 +272,12 @@
           (content-length (header-value 'content-length headers)))
      (if (and (eq? ct-symbol 'application/json)
               content-length (integer? content-length) (> content-length 0))
-         (let ((body (read-string content-length (request-port req))))
-           (if (string-null? body)
+         ;; content-length counts bytes, so the body is read as bytes
+         ;; and then decoded; read-string would count characters.
+         (let ((bytes (read-bytevector content-length (request-port req))))
+           (if (eof-object? bytes)
                '()
-               (json->sexp (json-read (open-input-string body)))))
+               (json->sexp (json-read (open-input-string (utf8->string bytes))))))
          '()))
    (e () '())))
 
@@ -631,7 +633,7 @@
                                            (safe-attachment-filename
                                             (alist-ref 'filename meta))))))
                  (list 'x-content-type-options "nosniff"))
-           (blob->string data)))
+           data))
     (_ (api-result->response result))))
 
 ;; POST /issues/:id/attachments -- body {filename, data (base64),
@@ -894,9 +896,23 @@
                      (when (rest-server-debug)
                        (printf "Error: ~A~%" msg))
                      (error-response "Internal server error" 500))))))))
-      (send-response code: (car result)
-                      headers: (cadr result)
-                      body: (caddr result)))))
+      (if (bytevector? (caddr result))
+          (send-bytes-response (car result) (cadr result) (caddr result))
+          (send-response code: (car result)
+                         headers: (cadr result)
+                         body: (caddr result))))))
+
+;; Send a response of code with headers whose body is bytes, a
+;; bytevector.  send-response takes only a string body, which it writes
+;; as text.
+(define (send-bytes-response code headers bytes)
+  (parameterize ((current-response (update-response (current-response) code: code)))
+    (with-headers (cons (list 'content-length (bytevector-length bytes)) headers)
+      (lambda ()
+        (write-logged-response)
+        (unless (eq? 'HEAD (request-method (current-request)))
+          (write-bytevector bytes (response-port (current-response))))
+        (finish-response-body (current-response))))))
 
 
 ;;; ============================================================

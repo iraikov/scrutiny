@@ -21,6 +21,7 @@
          )
         
         (import scheme
+                (scheme base)
                 (chicken base)
                 (chicken time))
 

@@ -34,6 +34,7 @@
 ;;; precedent as tests/test-rest-api.scm and tests/test-web-ui.scm.
 
 (import scheme
+        (scheme base)
         (chicken base)
         (chicken process)
         (chicken process-context)
@@ -102,9 +103,9 @@
                 (end (or (substring-index "\n" out start) (string-length out))))
            (string-trim-both (substring out start end))))))
 
-(define all-bytes (list->string (map integer->char (iota 256))))
+(define all-bytes (apply bytevector (iota 256)))
 (define bytes-file (make-pathname scratch-dir "bytes.bin"))
-(call-with-output-file bytes-file (lambda (p) (display all-bytes p)) #:binary)
+(call-with-output-file bytes-file (lambda (p) (write-bytevector all-bytes p)) #:binary)
 
 (define cli-issue-id
   (value-after "Issue created with ID:"
@@ -142,7 +143,7 @@
          (dl (run-cli (format "download-attachment ~A ~A" att-id target) '())))
     (test-assert "download-attachment saves the file" (substring-index "saved to" dl))
     (test "the downloaded file has the exact bytes" all-bytes
-          (call-with-input-file target (lambda (p) (read-string #f p)) #:binary))
+          (call-with-input-file target (lambda (p) (read-bytevector #f p)) #:binary))
     (test-assert "delete-attachment survives end of input"
       (substring-index "cancelled" (run-cli (format "delete-attachment ~A" att-id) '())))))
 

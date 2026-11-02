@@ -5,6 +5,7 @@
          )
         
         (import scheme
+                (scheme base)
                 (chicken base)
                 (chicken condition)
                 (chicken string)

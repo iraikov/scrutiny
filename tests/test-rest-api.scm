@@ -4,6 +4,8 @@
 ;;;
 
 (import scheme
+        (scheme base)
+        (chicken bytevector)
         (chicken base)
         (chicken file)
         (chicken pathname)
@@ -88,10 +90,13 @@
 ;; The header block of the most recent response, for tests of headers.
 (define last-response-head "")
 
+;; The body (text) is sent as UTF-8.  The response is read as bytes and
+;; returned as a raw string, one character per byte, so that binary
+;; content can be compared exactly.
 (define (http-request method path #!optional body headers)
   (let-values (((in out) (tcp-connect "localhost" test-server-port)))
-    (let* ((body-str (or body ""))
-           (content-length (string-length body-str))
+    (let* ((body-bytes (string->utf8 (or body "")))
+           (content-length (bytevector-length body-bytes))
            (extra-header-lines
             (map (lambda (h) (format "~A: ~A" (car h) (cdr h))) (or headers '())))
            (header-lines
@@ -106,9 +111,9 @@
                  '()))))
       (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
       (display "\r\n" out)
-      (when (> content-length 0) (display body-str out))
+      (when (> content-length 0) (write-bytevector body-bytes out))
       (flush-output out)
-      (let ((response-text (read-string #f in)))
+      (let ((response-text (latin1->string (read-bytevector #f in))))
         (close-input-port in)
         (close-output-port out)
         (let* ((header-end (substring-index "\r\n\r\n" response-text))

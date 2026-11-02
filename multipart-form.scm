@@ -27,8 +27,12 @@
 ;; or #f when the input does not start with what it parses; each grammar
 ;; rule below is one such parser, following the ABNF quoted above it.
 ;;
-;; The input of the parsers is a position in the body string. A part's
-;; content is taken by searching for the next delimiter.
+;; The body is bytes.  The parsers read it as a raw string, one character
+;; per byte (see binary-utils.scm), so that the content of a part is
+;; taken byte for byte; the input of the parsers is a position in that
+;; string.  A part's content is taken by searching for the next
+;; delimiter.  Field names, file names and the values of ordinary fields
+;; are then decoded from UTF-8, the encoding browsers use for forms.
 
 (module multipart-form
         (
@@ -44,18 +48,21 @@
          )
 
         (import scheme
+                (scheme base)
                 (chicken base)
+                (chicken bytevector)
                 (chicken io)
                 (chicken string)
                 srfi-1
                 srfi-13
                 srfi-14
-                matchable)
+                matchable
+                binary-utils)
 
 
 ;; One part of a form: the field name, the file name (#f for an ordinary
 ;; field), the part's content type (#f when not given) and its content as
-;; a byte string.
+;; a bytevector.
 (define-record-type multipart-part
   (make-multipart-part name filename content-type data)
   multipart-part?
@@ -206,7 +213,7 @@
 (define header
   (using (seq (many1 field-name-char?) (lit ":") wsp (until "\r\n") crlf)
          (match-lambda ((name _ _ value _)
-                        (cons (string-downcase name) (string-trim-right value))))))
+                        (cons (string-downcase name) (string-trim-right value wsp-char?))))))
 
 ;;  body-part := *header CRLF content
 ;;  content   := *OCTET, up to the next delimiter
@@ -219,12 +226,13 @@
 (define (headers->part headers content)
   (let* ((params (disposition-parameters
                   (or (alist-ref "content-disposition" headers string=?) "")))
+         (text (lambda (raw) (and raw (raw->text raw))))
          (name (alist-ref "name" params string=?)))
     (and name
-         (make-multipart-part name
-                              (alist-ref "filename" params string=?)
-                              (alist-ref "content-type" headers string=?)
-                              content))))
+         (make-multipart-part (text name)
+                              (text (alist-ref "filename" params string=?))
+                              (text (alist-ref "content-type" headers string=?))
+                              (string->latin1 content)))))
 
 ;;  multipart-body    := [preamble CRLF] dash-boundary transport-padding CRLF
 ;;                       body-part *encapsulation
@@ -254,12 +262,14 @@
 ;;; Entry points
 
 ;; The parts of body, a multipart/form-data body delimited by boundary.
-;; Signals an error with message "malformed-multipart" when body does not
-;; have that form.
+;; body is a bytevector, or a string, which is taken as text and read as
+;; its UTF-8 encoding.  Signals an error with message
+;; "malformed-multipart" when body does not have that form.
 (define (parse-multipart-body body boundary)
-  (match ((multipart-body boundary) (make-input body))
-    ((parts rst) parts)
-    (else (error 'parse-multipart-body "malformed-multipart"))))
+  (let ((raw (latin1->string (if (string? body) (string->utf8 body) body))))
+    (match ((multipart-body boundary) (make-input raw))
+      ((parts rst) parts)
+      (else (error 'parse-multipart-body "malformed-multipart")))))
 
 ;; Read a multipart/form-data body of content-length bytes from port and
 ;; parse it.  Signals "multipart-too-large" when content-length exceeds
@@ -267,20 +277,20 @@
 (define (read-multipart-body port boundary content-length #!key (max-length #f))
   (when (and max-length (> content-length max-length))
     (error 'read-multipart-body "multipart-too-large" content-length max-length))
-  (let ((body (read-string content-length port)))
-    (if (or (eof-object? body) (< (string-length body) content-length))
+  (let ((body (read-bytevector content-length port)))
+    (if (or (eof-object? body) (< (bytevector-length body) content-length))
         (error 'read-multipart-body "malformed-multipart" "body shorter than its Content-Length")
         (parse-multipart-body body boundary))))
 
 
 ;;; Lookup
 
-;; The value of the ordinary (non-file) field name, or #f.
+;; The value of the ordinary (non-file) field name, as text, or #f.
 (define (multipart-field parts name)
   (let ((part (find (lambda (p) (and (string=? (multipart-part-name p) name)
                                      (not (multipart-part-filename p))))
                     parts)))
-    (and part (multipart-part-data part))))
+    (and part (utf8->string (multipart-part-data part)))))
 
 ;; The file submitted in field name, or #f.  A file input left empty is
 ;; sent with an empty file name, and counts as no file.

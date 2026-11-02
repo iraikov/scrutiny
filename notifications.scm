@@ -56,11 +56,10 @@
          )
 
         (import scheme
+                (scheme base)
                 (chicken base)
-                (chicken blob)
                 (chicken condition)
                 (chicken port)
-                (chicken random)
                 (chicken string)
                 (chicken time)
                 (chicken time posix)
@@ -73,6 +72,7 @@
                 sxml-transforms
                 yasos
                 (prefix sqlite3 sqlite3:)
+                binary-utils
                 scrutiny-lib)
 
 
@@ -394,12 +394,7 @@
 ;; URLs stop working.
 
 (define (random-hex n)
-  (let ((bytes (blob->string (random-bytes (make-blob n)))))
-    (apply string-append
-           (map (lambda (c)
-                  (let ((h (number->string (char->integer c) 16)))
-                    (if (= (string-length h) 1) (string-append "0" h) h)))
-                (string->list bytes)))))
+  (bytevector->hex (random-bytevector n)))
 
 ;; The feed token of user-id, made on first use.
 (define (feed-token user-id)

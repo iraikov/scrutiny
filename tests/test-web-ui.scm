@@ -8,6 +8,8 @@
 ;;; clobber tests/run.scm's top-level bindings if loaded inline.
 
 (import scheme
+        (scheme base)
+        (chicken bytevector)
         (chicken base)
         (chicken file)
         (chicken pathname)
@@ -86,11 +88,15 @@
    (map (lambda (p) (string-append (enc (car p)) "=" (enc (cdr p)))) pairs)
    "&"))
 
+;; body is a raw string, one character per byte (a multipart body mixes
+;; form text with file bytes).  The response is read as bytes and
+;; returned as a raw string too, so that binary content can be compared
+;; exactly.
 (define (web-http-request method path #!optional body cookie
                           (content-type "application/x-www-form-urlencoded"))
   (let-values (((in out) (tcp-connect "localhost" web-test-port)))
-    (let* ((body-str (or body ""))
-           (content-length (string-length body-str))
+    (let* ((body-bytes (string->latin1 (or body "")))
+           (content-length (bytevector-length body-bytes))
            (header-lines
             (filter (lambda (x) x)
                     (list (format "~A ~A HTTP/1.1" method path)
@@ -103,9 +109,9 @@
                                (format "Content-Length: ~A" content-length))))))
       (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
       (display "\r\n" out)
-      (when (> content-length 0) (display body-str out))
+      (when (> content-length 0) (write-bytevector body-bytes out))
       (flush-output out)
-      (let ((response-text (read-string #f in)))
+      (let ((response-text (latin1->string (read-bytevector #f in))))
         (close-input-port in)
         (close-output-port out)
         (let* ((header-end (substring-index "\r\n\r\n" response-text))

@@ -16,8 +16,9 @@
          )
         
         (import scheme
+                (scheme base)
                 (chicken base)
-                (chicken blob)
+                (chicken bytevector)
                 (chicken condition)
                 (chicken string)
                 (chicken time)

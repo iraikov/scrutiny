@@ -83,9 +83,9 @@
 
 
         
-(import scheme (chicken base) (chicken string) (chicken format)
-        (chicken time) (chicken port) (chicken random)
-        (chicken file) (chicken pathname) (chicken io) (chicken blob)
+(import scheme (scheme base) (chicken base) (chicken string) (chicken format)
+        (chicken time) (chicken port)
+        (chicken file) (chicken pathname) (chicken io) (chicken bytevector)
         datatype json
         (prefix (only srfi-1 fold any every filter) list.)
         srfi-13
@@ -96,6 +96,7 @@
         sql-null
         (prefix sqlite3 sqlite3:)
         (only schema-migrations migrate-db!)
+        binary-utils
         auth-interface
         session-interface
         )
@@ -133,7 +134,7 @@
 
 ;; Attachment record.  An attachment is a file of an issue, attached to
 ;; the issue itself (comment-id #f) or to one of its comments.  data is a
-;; blob of the file's bytes, or #f in records read without it.
+;; bytevector of the file's bytes, or #f in records read without it.
 (define-record-type attachment
   (make-attachment id issue-id comment-id filename content-type size sha256
                    uploader-id created-at data)
@@ -174,15 +175,10 @@
 ;; keeps identifiers made in the same second, in the same or in different
 ;; processes, apart.
 (define (generate-id)
-  (let ((bytes (random-bytes (make-blob 6))))
-    (string-append
-     (number->string (current-seconds))
-     "-"
-     (apply string-append
-            (map (lambda (i)
-                   (let ((h (number->string (char->integer (string-ref (blob->string bytes) i)) 16)))
-                     (if (= (string-length h) 1) (string-append "0" h) h)))
-                 '(0 1 2 3 4 5))))))
+  (string-append
+   (number->string (current-seconds))
+   "-"
+   (bytevector->hex (random-bytevector 6))))
 
 
 (define (alist-extend k v lst #!key (cmp eqv?) (extend cons) (initial list))
@@ -627,21 +623,22 @@
         trimmed)))
 
 (define (bytes-sha256 bytes)
-  (message-digest-blob (sha256-primitive) bytes))
+  (message-digest-bytevector (sha256-primitive) bytes))
 
-;; Make an attachment of issue-id holding bytes (a blob or a string).
-;; When comment-id is given the file belongs to that comment of the
-;; issue; uploader-id names the user adding it.
+;; Make an attachment of issue-id holding bytes (a bytevector, or a text
+;; string, which is stored as its UTF-8 encoding).  When comment-id is
+;; given the file belongs to that comment of the issue; uploader-id names
+;; the user adding it.
 (define (bytes->attachment issue-id filename content-type bytes
                            #!key (comment-id #f) (uploader-id #f) (id #f))
-  (let ((data (if (string? bytes) (string->blob bytes) bytes))
+  (let ((data (if (string? bytes) (string->utf8 bytes) bytes))
         (name (safe-attachment-filename filename)))
     (make-attachment (or id (generate-id))
                      issue-id
                      comment-id
                      name
                      (or content-type (guess-content-type name))
-                     (blob-size data)
+                     (bytevector-length data)
                      (bytes-sha256 data)
                      uploader-id
                      (current-seconds)
@@ -653,7 +650,9 @@
   (unless (and (file-exists? filepath) (not (directory-exists? filepath)))
     (error 'file->attachment "File not found" filepath))
   (let ((bytes (call-with-input-file filepath
-                 (lambda (port) (or (read-string #f port) ""))
+                 (lambda (port)
+                   (let ((bv (read-bytevector #f port)))
+                     (if (eof-object? bv) (bytevector) bv)))
                  #:binary)))
     (bytes->attachment issue-id filepath #f bytes
                        comment-id: comment-id uploader-id: uploader-id id: id)))
@@ -763,7 +762,7 @@
     (let ((dir (pathname-directory full-path)))
       (when dir (create-directory dir #t)))
     (call-with-output-file full-path
-      (lambda (port) (write-string (blob->string (attachment-data att)) #f port))
+      (lambda (port) (write-bytevector (attachment-data att) port))
       #:binary)
     full-path))
 

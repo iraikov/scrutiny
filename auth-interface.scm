@@ -30,15 +30,16 @@
          )
         
         (import scheme
+                (scheme base)
                 (chicken base)
-                (chicken blob)
+                (chicken bytevector)
                 (chicken foreign)
                 (chicken string)
                 (chicken time)
-                (chicken random)
                 crypt ; For password hashing
                 pbkdf2
                 base64
+                binary-utils
                 )
 
 ;; Define the user record
@@ -68,10 +69,16 @@
 (define prompt-password
   (foreign-lambda nonnull-c-string "getpass" nonnull-c-string))
 
+;; The PBKDF2 key of password with salt (a raw string), as a raw string.
+;; The password is taken as its UTF-8 bytes, as the CHICKEN 5 build did,
+;; so that stored hashes still verify.
+(define (password-key password salt)
+  (latin1->string (pbkdf2-hmac-sha256 (text->raw password) salt 10000 37)))
+
 ;; Helper for hashing passwords
 (define (hash-password password)
   (let* ((salt (crypt password))
-         (key (blob->string (pbkdf2-hmac-sha256 password salt 10000 37))))
+         (key (password-key password salt)))
     (string-append
      (base64-encode salt)
      "$"
@@ -81,19 +88,14 @@
   (let* ((parts (string-split hash "$"))
          (salt (base64-decode (car parts)))
          (stored-hash (base64-decode (cadr parts)))
-         (computed-hash (blob->string (pbkdf2-hmac-sha256 password salt 10000 37))))
+         (computed-hash (password-key password salt)))
     (equal? stored-hash computed-hash)))
 
 ;; N bytes from the operating system's entropy source, as 2N lowercase
 ;; hex digits.  Tokens and identifiers are built from this so that they
 ;; cannot be predicted from the time or from another process's output.
 (define (random-hex n)
-  (let ((bytes (blob->string (random-bytes (make-blob n)))))
-    (apply string-append
-           (map (lambda (c)
-                  (let ((h (number->string (char->integer c) 16)))
-                    (if (= (string-length h) 1) (string-append "0" h) h)))
-                (string->list bytes)))))
+  (bytevector->hex (random-bytevector n)))
 
 ;; Generate a secure reset token: the time followed by 128 random bits
 (define (generate-reset-token)

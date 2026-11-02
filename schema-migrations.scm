@@ -89,8 +89,9 @@
          )
 
         (import scheme
+                (scheme base)
                 (chicken base)
-                (chicken blob)
+                (chicken bytevector)
                 (chicken condition)
                 (chicken file)
                 (chicken pathname)
@@ -398,11 +399,11 @@
 ;; Define the SQL functions migrations may use (see the module comment).
 (define (register-migration-functions! db)
   (sqlite3:define-function db "scrutiny_unbase64" 1
-                           (lambda (s) (string->blob (base64-decode s))))
+                           (lambda (s) (string->latin1 (base64-decode s))))
   (sqlite3:define-function db "scrutiny_sha256" 1
                            (lambda (b)
-                             (message-digest-blob (sha256-primitive)
-                                                  (if (string? b) (string->blob b) b)))))
+                             (message-digest-bytevector (sha256-primitive)
+                                                        (if (string? b) (string->utf8 b) b)))))
 
 ;; sql with its leading whitespace and SQL comments removed.
 (define (skip-blanks sql)

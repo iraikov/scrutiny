@@ -1,6 +1,7 @@
 ;;; tests/run.scm — unit tests for credentials and project-management modules
 
 (import scheme
+        (scheme base)
         (chicken base)
         (chicken file)
         (chicken pathname)
@@ -12,7 +13,8 @@
         (chicken tcp)
         (chicken condition)
         (chicken process)
-        (chicken blob)
+        (chicken process-context)
+        (chicken bytevector)
         (chicken sort)
         (prefix sqlite3 sqlite3:)
         srfi-1
@@ -790,10 +792,14 @@
   (test "uppercase extension" "image/png" (guess-content-type "IMAGE.PNG")))
 
 ;; Every byte value once, to check that binary data survives unchanged.
-(define all-bytes (list->string (map integer->char (iota 256))))
+(define all-bytes (apply bytevector (iota 256)))
 
 (define (read-binary-file path)
-  (call-with-input-file path (lambda (p) (or (read-string #f p) "")) #:binary))
+  (call-with-input-file path
+    (lambda (p)
+      (let ((bv (read-bytevector #f p)))
+        (if (eof-object? bv) (bytevector) bv)))
+    #:binary))
 
 ;; -- bytes->attachment and file->attachment ---------------------------------
 
@@ -809,7 +815,7 @@
       (test "sha256 of the bytes"
             "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880"
             (attachment-sha256 att))
-      (test "data is a blob" #t (blob? (attachment-data att)))
+      (test "data is a bytevector" #t (bytevector? (attachment-data att)))
       (test "content type guessed from name" "application/octet-stream"
             (attachment-content-type att)))
     (test "an issue-level attachment has no comment" #f
@@ -824,7 +830,7 @@
         (test "filename is the base name" "test-attach.txt" (attachment-filename att))
         (test "content-type detected" "text/plain" (attachment-content-type att))
         (test "size is the file size" 13 (attachment-size att))
-        (test "data holds the bytes" "Hello, World!" (blob->string (attachment-data att)))))
+        (test "data holds the bytes" "Hello, World!" (utf8->string (attachment-data att)))))
     (delete-file temp-file))
   (test "missing file signals an error" 'error
         (condition-case (file->attachment "/nonexistent/path/file.txt" "issue")
@@ -839,7 +845,7 @@
            (back (get-attachment (attachment-id saved)))
            (meta (get-attachment-metadata (attachment-id saved))))
       (test "binary data round-trips exactly" all-bytes
-            (blob->string (attachment-data back)))
+            (attachment-data back))
       (test "size is stored" 256 (attachment-size back))
       (test "sha256 is stored" (attachment-sha256 saved) (attachment-sha256 back))
       (test "issue-id is stored" issue-id (attachment-issue-id back))
@@ -966,6 +972,8 @@
   (condition-case (begin (thunk) #f)
     (e (exn) ((condition-property-accessor 'exn 'message) e))))
 
+;; The body is built as a raw string (one character per byte) and parsed
+;; as the bytes it stands for.
 (let* ((binary (list->string (map integer->char '(0 13 10 45 45 120 255))))
        (body (crlf "preamble to skip"
                    "--b"
@@ -984,7 +992,7 @@
                    ""
                    "--b--"
                    ""))
-       (parts (parse-multipart-body body "b")))
+       (parts (parse-multipart-body (string->latin1 body) "b")))
   (test "every part is read" 3 (length parts))
   (test "an ordinary field" "Hello" (multipart-field parts "title"))
   (test "a file is not an ordinary field" #f (multipart-field parts "file"))
@@ -992,12 +1000,28 @@
         (multipart-part-filename (multipart-file parts "file")))
   (test "a file's content type" "application/octet-stream"
         (multipart-part-content-type (multipart-file parts "file")))
-  (test "binary content, including CRLF and dashes, is kept" binary
+  (test "binary content, including CRLF and dashes, is kept" (string->latin1 binary)
         (multipart-part-data (multipart-file parts "file")))
   (test "a file input left empty counts as no file" #f (multipart-file parts "empty"))
   (test "an unknown field is #f" #f (multipart-field parts "missing")))
 
 (test "a body with no parts" '() (parse-multipart-body "--b--\r\n" "b"))
+
+(let ((parts (parse-multipart-body
+              (crlf "--b"
+                    "Content-Disposition: form-data; name=\"body\""
+                    ""
+                    "Gr\xfc;\xdf;e, \x65e5;\x672c;"
+                    "--b"
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"voil\xe0;.txt\""
+                    ""
+                    "x"
+                    "--b--")
+              "b")))
+  (test "a non-ASCII field value is decoded as UTF-8"
+        "Gr\xfc;\xdf;e, \x65e5;\x672c;" (multipart-field parts "body"))
+  (test "a non-ASCII file name is decoded, its last byte kept"
+        "voil\xe0;.txt" (multipart-part-filename (multipart-file parts "file"))))
 
 (test "a body without the boundary is malformed" "malformed-multipart"
       (multipart-error (lambda () (parse-multipart-body "just text" "b"))))
@@ -1301,7 +1325,7 @@
          (cid (cadr (api:comment-issue owner iid "tester" "with a file")))
          (upload (lambda (token name . comment)
                    (apply api:upload-attachment token iid name #f
-                          (base64-encode all-bytes) comment))))
+                          (base64-encode (latin1->string all-bytes)) comment))))
     (assign-role-to-user (user-id (get-user "att-admin")) "admin")
     (let* ((on-issue (upload owner "issue.bin"))
            (on-comment (upload owner "comment.txt" cid))
@@ -1321,8 +1345,8 @@
             (alist-ref 'filename (cadr (api:attachment-info owner (alist-ref 'id meta)))))
       (let ((content (api:attachment-content owner (alist-ref 'id meta))))
         (test "attachment-content returns the bytes" all-bytes
-              (blob->string (caddr content))))
-      (test "get-attachment includes base64 data" (base64-encode all-bytes)
+              (caddr content)))
+      (test "get-attachment includes base64 data" (base64-encode (latin1->string all-bytes))
             (alist-ref 'data (cadr (api:get-attachment owner (alist-ref 'id meta)))))
       (test "comments in the issue carry their attachments" 1
             (length (alist-ref 'attachments
@@ -1620,10 +1644,12 @@
 ;; the real server and talks to it over a real socket.
 (define rest-test-port 18199)
 
+;; The body (text) is sent as UTF-8; the response is read as bytes and
+;; decoded, since Content-Length counts bytes.
 (define (rest-http-request method path #!optional body token)
   (let-values (((in out) (tcp-connect "localhost" rest-test-port)))
-    (let* ((body-str (or body ""))
-           (content-length (string-length body-str))
+    (let* ((body-bytes (string->utf8 (or body "")))
+           (content-length (bytevector-length body-bytes))
            (header-lines
             (filter (lambda (x) x)
                     (list (format "~A ~A HTTP/1.1" method path)
@@ -1635,9 +1661,9 @@
                                (format "Content-Length: ~A" content-length))))))
       (for-each (lambda (line) (display line out) (display "\r\n" out)) header-lines)
       (display "\r\n" out)
-      (when (> content-length 0) (display body-str out))
+      (when (> content-length 0) (write-bytevector body-bytes out))
       (flush-output out)
-      (let ((response-text (read-string #f in)))
+      (let ((response-text (utf8->string (read-bytevector #f in))))
         (close-input-port in)
         (close-output-port out)
         (let* ((header-end (substring-index "\r\n\r\n" response-text))
@@ -1758,9 +1784,15 @@
 ;; independent test database and server instance -- loading it into
 ;; this same top-level environment would silently clobber those
 ;; bindings out from under the tests above.
+
+;; Run the suite in file as a subprocess, under the same csi that is
+;; running this file, and return its exit status.
+(define (run-suite file)
+  (system (string-append (executable-pathname) " -s " file)))
+
 (test-begin "scrutiny-rest (full endpoint suite)")
 (test "tests/test-rest-api.scm passes" 0
-      (system "/home/igr/bin/chicken/bin/csi -s tests/test-rest-api.scm"))
+      (run-suite "tests/test-rest-api.scm"))
 (test-end "scrutiny-rest (full endpoint suite)")
 
 
@@ -1776,7 +1808,7 @@
 ;; would otherwise clobber the ones already defined in this file.
 (test-begin "scrutiny-web (full UI suite)")
 (test "tests/test-web-ui.scm passes" 0
-      (system "/home/igr/bin/chicken/bin/csi -s tests/test-web-ui.scm"))
+      (run-suite "tests/test-web-ui.scm"))
 (test-end "scrutiny-web (full UI suite)")
 
 
@@ -1790,7 +1822,7 @@
 ;; scratch databases, so it runs as a subprocess like the suites above.
 (test-begin "schema-migrations (versioning suite)")
 (test "tests/test-migrations.scm passes" 0
-      (system "/home/igr/bin/chicken/bin/csi -s tests/test-migrations.scm"))
+      (run-suite "tests/test-migrations.scm"))
 (test-end "schema-migrations (versioning suite)")
 
 
@@ -1805,7 +1837,7 @@
 ;; running the CLI as a subprocess with piped/redirected stdin.
 (test-begin "scrutiny-cli (fix regressions)")
 (test "tests/test-cli-fixes.scm passes" 0
-      (system "/home/igr/bin/chicken/bin/csi -s tests/test-cli-fixes.scm"))
+      (run-suite "tests/test-cli-fixes.scm"))
 (test-end "scrutiny-cli (fix regressions)")
 
 (test-exit)

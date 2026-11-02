@@ -49,6 +49,7 @@
          )
 
         (import scheme
+                (scheme base)
                 (chicken base)
                 (chicken file)
                 (chicken time)

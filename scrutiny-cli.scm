@@ -16,7 +16,8 @@
 ;;   issue-attachments <id> List the files attached to an issue
 ;;   help                  Show this help message (lists every command)
 
-(import scheme 
+(import scheme
+        (scheme base)
         (chicken base)
         (chicken condition)
         (chicken file)

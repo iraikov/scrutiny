@@ -118,6 +118,7 @@
          )
 
 (import scheme
+        (scheme base)
         (chicken base)
         (chicken condition)
         (chicken time)
@@ -125,7 +126,7 @@
         (chicken string)
         (chicken file)
         (chicken pathname)
-        (chicken blob)
+        (chicken bytevector)
         srfi-1
         base64
         (prefix sqlite3 sqlite3:)
@@ -201,7 +202,7 @@
 (define (attachment-metadata->alist att)
   (append (attachment->alist att)
           (if (attachment-data att)
-              `((data . ,(base64-encode (blob->string (attachment-data att)))))
+              `((data . ,(base64-encode (latin1->string (attachment-data att)))))
               '())))
 
 (define (user->alist usr)
@@ -830,7 +831,8 @@
    (save-new-attachment
     token
     (lambda (uploader)
-      (bytes->attachment issue-id filename content-type (base64-decode data-base64)
+      (bytes->attachment issue-id filename content-type
+                         (string->latin1 (base64-decode data-base64))
                          comment-id: comment-id uploader-id: uploader)))))
 
 ;; Attach the local file at filepath.  For the CLI, which runs where its
@@ -866,8 +868,8 @@
          `(attachment ,(attachment->alist att))
          '(error "attachment-not-found")))))
 
-;; Metadata and raw bytes (a blob) of one attachment, for downloads:
-;; (attachment-content metadata-alist blob).
+;; Metadata and raw bytes (a bytevector) of one attachment, for downloads:
+;; (attachment-content metadata-alist bytevector).
 (define (api:attachment-content token attachment-id)
   (with-api-error-handling
    (require-session token "view_issue")
