@@ -25,7 +25,7 @@ all three built on top of the same core library and s-expression API layer.
 - [CHICKEN Scheme](https://www.call-cc.org/) 6.1.0 or later.
   CHICKEN 6.0.0 builds Scrutiny and passes its tests, but do not run the web or REST server on it: its compiler merges closures in a way that is not safe for threaded code. Eggs are built at `-O2` or higher by default, which turns this on, and under concurrent requests the servers then drop connections and return wrong results. If you must use 6.0.0 for the servers, build every egg Scrutiny depends on with `-O1`.
 - The following eggs (installed automatically by `chicken-install`, see [scrutiny.egg](scrutiny.egg)): `srfi-1 srfi-13 srfi-14 srfi-18 srfi-69 datatype crypt message-digest sha2 base64 pbkdf2 sqlite3 sql-null json openssl spiffy intarweb uri-common uri-generic sxml-transforms awful http-session spiffy-cookies matchable yasos`
-- A `sqlite3` egg that passes byte lengths to SQLite. Version 3.7.4 passes character counts instead, so any text with non-ASCII characters is cut short when it is written. Until a fixed version is released, install it with the patch in `patches/`:
+- `sqlite3` 3.7.5 or later, which `chicken-install` fetches for you. Version 3.7.4 tells SQLite the length of a text value in characters rather than bytes, so text with non-ASCII characters is cut short when it is written, and the non-ASCII tests in `tests/` fail. If you have to keep 3.7.4, rebuild it with the fix in `patches/`:
 
   ```bash
   chicken-install -r sqlite3                     # fetch the source into the cache
@@ -34,8 +34,6 @@ all three built on top of the same core library and s-expression API layer.
   patch -p1 < /path/to/scrutiny/patches/sqlite3-3.7.4-byte-lengths.patch
   chicken-install
   ```
-
-  The non-ASCII tests in `tests/` fail without this patch.
 
 ## Installation
 
@@ -49,7 +47,7 @@ This builds the core library, the REST and web UI extensions, and the `scrutiny`
 
 ### Upgrading from a CHICKEN 5 build
 
-Databases written by the CHICKEN 5 build of Scrutiny work unchanged: passwords still verify, repository credentials still decrypt, and attachments keep their bytes. To upgrade, install CHICKEN 6 and the patched `sqlite3` egg, then run `chicken-install` in the project directory. Remove any `*.so`, `*.import.scm` and other build files left by CHICKEN 5 first, because CHICKEN 6 cannot load them. `tests/test-c5-golden.scm` checks this compatibility against values recorded from the CHICKEN 5 build.
+Databases written by the CHICKEN 5 build of Scrutiny work unchanged: passwords still verify, repository credentials still decrypt, and attachments keep their bytes. To upgrade, install CHICKEN 6.1.0 or later, then run `chicken-install` in the project directory; it installs the eggs Scrutiny needs, including `sqlite3` 3.7.5. Remove any `*.so`, `*.import.scm` and other build files left by CHICKEN 5 first, because CHICKEN 6 cannot load them. `tests/test-c5-golden.scm` checks this compatibility against values recorded from the CHICKEN 5 build.
 
 ## Getting started: the CLI
 

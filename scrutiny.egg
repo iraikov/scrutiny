@@ -7,18 +7,23 @@
  ; Egg category
  (category tools)
 
- ; A list of eggs scrutiny depends on (CHICKEN 6).
+ ; Eggs Scrutiny depends on (CHICKEN 6.1.0 or later).  sqlite3 3.7.5 is
+ ; the first version that passes text lengths to SQLite in bytes, and
+ ; spiffy 6.5 and awful 1.0.5 count Content-Length in bytes.
  (dependencies srfi-1 srfi-13 srfi-14 srfi-18 srfi-69
                datatype crypt message-digest sha2 base64 pbkdf2
-               sqlite3 sql-null json openssl
-               spiffy intarweb uri-common uri-generic
-               sxml-transforms awful http-session spiffy-cookies
+               (sqlite3 "3.7.5") sql-null json openssl
+               (spiffy "6.5") intarweb uri-common uri-generic
+               sxml-transforms (awful "1.0.5") http-session spiffy-cookies
                matchable yasos
                )
 
- ; Components are built with -O1, which keeps closure sharing off: the
- ; web and REST servers run in threads, and closure sharing in CHICKEN
- ; 6.0.0 is not safe for threaded code.
+ ; Eggs needed only to run the tests in tests/.
+ (test-dependencies test)
+
+ ; Components are built with -O1, which keeps closure sharing off.  The
+ ; web and REST servers run in threads, and on CHICKEN 6.0.0 closure
+ ; sharing is not safe for threaded code.
 
  (author "Ivan Raikov")
 
